@@ -8,10 +8,12 @@
 # automatic Google Drive database backup.  See README.md for details.
 #
 # Roles
-#   superadmin   - everything an admin has, plus Users, Upgrade License and
-#                  Change Password (hidden from the Users panel)
+#   superadmin   - everything an admin has, plus Users, Upgrade License,
+#                  Change Password and Import Data (Word / Excel / CSV into
+#                  any table; errors are printed in the terminal)
 #   admin        - all clinic, staff, report and Google Drive panels
 #   receptionist - Issue Token, Today's Queue, Prescription Print, Print Settings
+#                  (Cancel Order / Return Order asks for a reason)
 #   doctor       - Add Medicine for their own patients only
 #
 # Demo logins created on the first run (change the passwords after first login!)
@@ -32,14 +34,17 @@ import os
 import queue
 import re
 import secrets
+import math
 import shutil
 import sqlite3
+import sys
 from string import Template
 import tempfile
 import threading
 import tkinter as tk
 import webbrowser
 from datetime import datetime, date, timedelta
+from datetime import time as dt_time
 from tkinter import ttk, messagebox, filedialog
 
 try:                                    # optional: lets staff photos be JPG/PNG/GIF/BMP
@@ -69,7 +74,19 @@ STATUS_WAITING = "Waiting"
 STATUS_SERVING = "Serving"
 STATUS_DONE = "Done"
 STATUS_SKIPPED = "Skipped"
-STATUSES = [STATUS_WAITING, STATUS_SERVING, STATUS_DONE, STATUS_SKIPPED]
+STATUS_CANCELLED = "Cancelled"      # cancel order: token / prescription cancelled, with a reason
+STATUS_RETURNED = "Returned"        # return order: token / prescription returned, with a reason
+STATUSES = [STATUS_WAITING, STATUS_SERVING, STATUS_DONE, STATUS_SKIPPED,
+            STATUS_CANCELLED, STATUS_RETURNED]
+RX_ACTIVE = "Active"
+CANCEL_TOKEN_REASONS = ["Patient left / did not wait", "Patient asked to cancel", "Doctor not available",
+                        "Token issued by mistake", "Duplicate token", "Wrong doctor selected"]
+RETURN_TOKEN_REASONS = ["Patient returned the token", "Visit was not completed", "Refund requested",
+                        "Wrong patient", "Doctor could not see the patient"]
+CANCEL_RX_REASONS = ["Written by mistake", "Wrong medicine", "Wrong patient",
+                     "Doctor changed the prescription", "Patient did not take the medicines"]
+RETURN_RX_REASONS = ["Medicines returned by the patient", "Wrong medicine given", "Patient did not need them",
+                     "Medicine damaged / expired", "Doctor changed the treatment"]
 
 LICENSE_CODES = {
     "1_day": {
@@ -135,6 +152,8 @@ PAGE_THEME = {
                  "title": "Upgrade License", "subtitle": "Check your package and enter a new registration code"},
     "password": {"icon": "\U0001F512", "label": "Change Password",    "color": "#d63031",
                  "title": "Change Password", "subtitle": "Superadmin only - set a new password for any login"},
+    "import":   {"icon": "\U0001F4E5", "label": "Import Data",        "color": "#e17055",
+                 "title": "Import Data", "subtitle": "Superadmin only - load Word, Excel or CSV data into any table"},
     "drive":    {"icon": "\U0001F4BE", "label": "Google Drive",       "color": "#4285f4",
                  "title": "Google Drive Backup", "subtitle": "Connect Google Drive to keep a live database backup"},
 }
@@ -799,6 +818,76 @@ class SearchCombobox(ttk.Combobox):
 # --------------------------------------------------------------------------
 # "Please wait" window shown while the database is being updated
 # --------------------------------------------------------------------------
+class ReasonDialog(tk.Toplevel):
+    """Asks for the reason of a cancel order / return order. The answer is required."""
+
+    def __init__(self, parent, title, heading, suggestions, ok_text):
+        super().__init__(parent)
+        self.withdraw()
+        self.title(title)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.result = None
+        box = ttk.Frame(self, padding=16)
+        box.pack(fill="both", expand=True)
+        ttk.Label(box, text=heading, font=("Segoe UI", 10, "bold"), wraplength=440,
+                  justify="left").pack(anchor="w")
+        ttk.Label(box, text="Common reasons (optional - pick one or type your own below)").pack(
+            anchor="w", pady=(12, 2))
+        self.var_pick = tk.StringVar()
+        pick = SearchCombobox(box, textvariable=self.var_pick, state="readonly", width=52,
+                              values=list(suggestions))
+        pick.pack(anchor="w")
+        pick.bind("<<ComboboxSelected>>", self._picked)
+        ttk.Label(box, text="Reason *").pack(anchor="w", pady=(10, 2))
+        self.txt = tk.Text(box, width=56, height=4, wrap="word", font=("Segoe UI", 10),
+                           relief="solid", borderwidth=1)
+        self.txt.pack(anchor="w")
+        self.lbl_error = ttk.Label(box, foreground="#c0392b")
+        self.lbl_error.pack(anchor="w", pady=(4, 0))
+        buttons = ttk.Frame(box)
+        buttons.pack(anchor="e", pady=(10, 0))
+        ttk.Button(buttons, text=ok_text, command=self._ok).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="Back", command=self._cancel).pack(side="left")
+        self.bind("<Escape>", lambda e: self._cancel())
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.update_idletasks()
+        try:
+            x = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_reqwidth()) // 2
+            y = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_reqheight()) // 3
+            self.geometry("+%d+%d" % (max(x, 0), max(y, 0)))
+        except tk.TclError:
+            pass
+        self.deiconify()
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.txt.focus_set()
+
+    def _picked(self, _event=None):
+        self.txt.delete("1.0", "end")
+        self.txt.insert("1.0", self.var_pick.get())
+
+    def _ok(self):
+        reason = " ".join(self.txt.get("1.0", "end").split())
+        if len(reason) < 3:
+            self.lbl_error.config(text="Please enter a reason (at least 3 characters).")
+            return
+        self.result = reason[:300]
+        self.destroy()
+
+    def _cancel(self):
+        self.result = None
+        self.destroy()
+
+    @classmethod
+    def ask(cls, parent, title, heading, suggestions, ok_text):
+        dialog = cls(parent, title, heading, suggestions, ok_text)
+        parent.wait_window(dialog)
+        return dialog.result
+
+
 class WaitingWindow(tk.Toplevel):
     def __init__(self, parent, text="Updating database...\nPlease wait."):
         super().__init__(parent)
@@ -975,6 +1064,20 @@ def print_page_size(cfg, content_height=100.0):
     return (short, long_) if portrait else (long_, short)
 
 
+def _row_value(row, key, default=""):
+    """Value of a column from a sqlite3.Row or dict; the default when the column does not exist."""
+    try:
+        value = row[key]
+    except (KeyError, IndexError):
+        return default
+    return default if value is None else value
+
+
+def _stamp_html(title, reason):
+    return ('<div class="stamp">%s%s</div>' % (
+        escape(title), ("<small>Reason: %s</small>" % escape(reason)) if reason else ""))
+
+
 _RECEIPT_CSS = Template("""
 @page { size: ${w}mm ${h}mm; margin: ${m}mm; }
 * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
@@ -1002,6 +1105,9 @@ ${zebra}
 .terms b { text-transform: uppercase; letter-spacing: .5px; }
 .terms ol { margin: 3px 0 0 ${indent}px; padding: 0; }
 .terms li { margin: 1px 0; }
+.stamp { text-align: center; font-weight: bold; font-size: ${big}px; letter-spacing: 3px; color: ${stamp_color};
+         border: 3px double ${stamp_color}; padding: ${cell}px; margin-bottom: ${pad}px; }
+.stamp small { display: block; font-size: ${small}px; letter-spacing: 0; font-weight: normal; margin-top: 2px; }
 .footer { margin-top: ${pad}px; text-align: center; font-size: ${small}px; ${caption_style} }
 """)
 
@@ -1065,7 +1171,7 @@ def _receipt_document(cfg, title, top, bottom, content_height):
     )
     if colorful:
         values.update(
-            font="'Segoe UI', Arial, sans-serif", ink="#263746", accent="#c0392b",
+            font="'Segoe UI', Arial, sans-serif", ink="#263746", accent="#c0392b", stamp_color="#c0392b",
             head_style="background:#1d4e89;color:#ffffff;border-radius:6px;",
             caption_style="color:#6b7a8c;",
             patient_style="background:#eef4fb;border-left:4px solid #1d4e89;",
@@ -1079,7 +1185,7 @@ def _receipt_document(cfg, title, top, bottom, content_height):
         )
     else:
         values.update(
-            font="'Courier New', Consolas, monospace", ink="#000000", accent="#000000",
+            font="'Courier New', Consolas, monospace", ink="#000000", accent="#000000", stamp_color="#000000",
             head_style="border-top:2px solid #000;border-bottom:2px solid #000;",
             caption_style="color:#000000;",
             patient_style="border-bottom:1px dashed #000;",
@@ -1101,7 +1207,10 @@ def _receipt_document(cfg, title, top, bottom, content_height):
 def token_receipt_html(token, cfg):
     rows = (("Doctor", token["doctor_name"]), ("Visit date", token["visit_date"]),
             ("Issued time", token["issued_at"]), ("Status", token["status"]))
-    top = (
+    stamp = ""
+    if _row_value(token, "status") in (STATUS_CANCELLED, STATUS_RETURNED):
+        stamp = _stamp_html("ORDER " + token["status"].upper(), _row_value(token, "status_reason"))
+    top = stamp + (
         '<div class="head"><div class="clinic">CLINIC TOKEN SLIP</div>'
         '<div class="caption">Doctor Meeting / Appointment Token Generator</div></div>'
         '<div class="token">#%s</div>'
@@ -1113,11 +1222,11 @@ def token_receipt_html(token, cfg):
               + '<div class="footer">Please wait for your token number to be called.</div>')
     est = 105 * (1.1 if cfg["style"] == "simple" else 1)
     est *= 1 + max(0.0, 80 - print_page_size(cfg, 100)[0]) / 100.0
-    est += _terms_height(cfg, cfg.get("terms_token"))
+    est += _terms_height(cfg, cfg.get("terms_token")) + (32 if stamp else 0)
     return _receipt_document(cfg, "Token #%s" % token["token_no"], top, bottom, est)
 
 
-def prescription_receipt_html(token, rows, cfg):
+def prescription_receipt_html(token, rows, cfg, stamp=None):
     med_rows, notes = [], []
     for row in rows:
         med_rows.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
@@ -1127,7 +1236,7 @@ def prescription_receipt_html(token, rows, cfg):
             notes.append("<li><b>%s:</b> %s</li>" % (
                 escape(row["medicine_name"]), escape(row["instructions"])))
     notes_html = "<ul>%s</ul>" % "".join(notes) if notes else "<div>No special instructions.</div>"
-    top = (
+    top = (_stamp_html("ORDER " + stamp[0], stamp[1]) if stamp else "") + (
         '<div class="head"><div class="clinic">CLINIC PRESCRIPTION</div>'
         '<div class="caption">Doctor Meeting / Appointment Token Generator</div></div>'
         '<div class="patient" style="margin-top:6px"><b>Patient:</b> %s<br>'
@@ -1145,7 +1254,7 @@ def prescription_receipt_html(token, rows, cfg):
     if cfg["style"] == "simple":
         est *= 1.25                                  # the monospace font wraps more
     est *= 1 + max(0.0, 80 - print_page_size(cfg, 100)[0]) / 100.0     # narrow paper wraps more
-    est += _terms_height(cfg, cfg.get("terms_rx"))
+    est += _terms_height(cfg, cfg.get("terms_rx")) + (32 if stamp else 0)
     return _receipt_document(cfg, "Prescription - %s" % token["patient_name"], top, bottom, est)
 
 
@@ -1160,6 +1269,402 @@ SAMPLE_PRESCRIPTION_ROWS = [
     {"medicine_name": "ORS sachet", "dosage": "1 sachet", "frequency": "As needed",
      "duration": "3 days", "instructions": "Mix in 1 litre of water"},
 ]
+
+
+# --------------------------------------------------------------------------
+# Data import: Word / Excel / CSV files into any table (superadmin only)
+# --------------------------------------------------------------------------
+MAX_IMPORT_ROWS = 50000
+MAX_IMPORT_FILE_MB = 25
+IMPORT_ROLES = ("admin", "doctor", "receptionist")
+
+
+class ImportFileError(Exception):
+    """The file cannot be read as a table (wrong type, missing library, no usable header)."""
+
+
+def import_log(message):
+    """Import problems are written to the terminal (stderr) the program was started from."""
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _c(header, key, kind="text", required=False, aliases=(), example=""):
+    return {"header": header, "key": key, "kind": kind, "required": required,
+            "aliases": tuple(aliases), "example": example}
+
+
+IMPORT_SPECS = {
+    "Doctors": {"table": "doctors", "columns": [
+        _c("Name", "name", required=True, example="Dr. Ali Raza"),
+        _c("Specialization", "specialization", aliases=("speciality",), example="General Physician"),
+        _c("Room", "room", example="105"),
+        _c("Active", "active", "bool", example="Yes"),
+    ]},
+    "Medicines": {"table": "medicines", "columns": [
+        _c("Name", "name", required=True, aliases=("medicine", "medicinename"), example="Paracetamol 500 mg"),
+        _c("Category", "category", example="Pain relief"),
+        _c("Active", "active", "bool", example="Yes"),
+    ]},
+    "Tokens": {"table": "tokens", "columns": [
+        _c("Token No", "token_no", "int", True, ("token", "tokennumber"), "1"),
+        _c("Patient Name", "patient_name", "text", True, ("patient", "name"), "Sample Patient"),
+        _c("Age", "age", "int", example="35"),
+        _c("Gender", "gender", "gender", example="Male"),
+        _c("Phone", "phone", example="0300-1234567"),
+        _c("Doctor", "doctor", "text", True, ("doctorname",), "Dr. Ayesha Khan"),
+        _c("Visit Date", "visit_date", "date", True, ("date",), "2026-01-15"),
+        _c("Issued At", "issued_at", "time", example="09:30"),
+        _c("Status", "status", "status", example="Waiting"),
+        _c("Notes", "notes", example=""),
+        _c("Reason", "status_reason", aliases=("cancelreason", "returnreason", "statusreason"), example=""),
+    ]},
+    "Prescriptions": {"table": "prescriptions", "columns": [
+        _c("Token No", "token_no", "int", True, ("token", "tokennumber"), "1"),
+        _c("Visit Date", "visit_date", "date", True, ("date",), "2026-01-15"),
+        _c("Doctor", "doctor", "text", True, ("doctorname",), "Dr. Ayesha Khan"),
+        _c("Medicine", "medicine", "text", True, ("medicinename",), "Paracetamol 500 mg"),
+        _c("Dosage", "dosage", example="1 tablet"),
+        _c("Frequency", "frequency", example="3 times a day"),
+        _c("Duration", "duration", example="5 days"),
+        _c("Instructions", "instructions", example="After meals"),
+    ]},
+    "Staff": {"table": "staff", "columns": [
+        _c("Name", "name", required=True, example="Bilal Ahmed"),
+        _c("Designation", "designation", example="Nurse"),
+        _c("Phone", "phone", example="0300-1234567"),
+        _c("CNIC", "cnic", example="35202-1234567-1"),
+        _c("Address", "address", example="Lahore"),
+        _c("Join Date", "join_date", "date", aliases=("joined", "joiningdate"), example="2026-01-01"),
+        _c("Base Salary", "base_salary", "float", aliases=("salary",), example="30000"),
+        _c("Active", "active", "bool", example="Yes"),
+    ]},
+    "Staff Salary": {"table": "staff_salary", "columns": [
+        _c("Staff", "staff", "text", True, ("staffname", "name"), "Bilal Ahmed"),
+        _c("Month", "month", "month", True, (), "2026-01"),
+        _c("Base Salary", "base_salary", "float", aliases=("salary", "base"), example="30000"),
+        _c("Allowances", "allowances", "float", example="2000"),
+        _c("Bonus", "bonus", "float", example="1000"),
+        _c("Deductions", "deductions", "float", example="500"),
+        _c("Paid", "paid", "bool", example="No"),
+        _c("Paid Date", "paid_date", "date", example=""),
+        _c("Notes", "notes", example=""),
+    ]},
+    "Users": {"table": "users", "columns": [
+        _c("Username", "username", required=True, example="newuser"),
+        _c("Full Name", "full_name", aliases=("name",), example="New User"),
+        _c("Password", "password", example="ChangeMe123"),
+        _c("Role", "role", "role", True, (), "receptionist"),
+        _c("Linked Doctor", "linked_doctor", "text", aliases=("doctor",), example=""),
+        _c("Active", "active", "bool", example="Yes"),
+    ]},
+}
+
+
+def _norm_header(text):
+    return re.sub(r"[^a-z0-9]", "", str(text if text is not None else "").lower())
+
+
+def _norm_name(text):
+    return re.sub(r"\s+", " ", re.sub(r"^dr\.?\s+", "", str(text).strip().lower()))
+
+
+def _cell_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if isinstance(value, datetime):
+        if value.hour or value.minute or value.second:
+            return value.strftime("%Y-%m-%d %H:%M:%S")
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, dt_time):
+        return value.strftime("%H:%M:%S")
+    return str(value).strip()
+
+
+def _guard_text(text):
+    """A text cell that starts like a spreadsheet formula is stored with a leading apostrophe,
+    so it can never run as a formula when the data is exported and opened in Excel again.
+    Phone numbers and plain numbers are left alone."""
+    if text[:1] in ("=", "+", "-", "@") and not re.fullmatch(r"[+\-]?[\d\s()\-.]+", text):
+        return "'" + text
+    return text
+
+
+_DATE_FORMATS = ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%d.%m.%Y", "%d %b %Y", "%d %B %Y",
+                 "%b %d, %Y", "%B %d, %Y")
+_MONTH_FORMATS = ("%Y-%m", "%m-%Y", "%m/%Y", "%Y/%m", "%b %Y", "%B %Y", "%b-%Y", "%B-%Y")
+
+
+def _parse_with(text, formats):
+    for fmt in formats:
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _coerce(kind, value, header):
+    """Turn one cell into a clean value (None when the cell is empty); ValueError when invalid."""
+    text = _cell_text(value)
+    if text == "":
+        return None
+    if kind == "text":
+        return _guard_text(text)
+    if kind == "int":
+        try:
+            number = float(text.replace(",", ""))
+        except ValueError:
+            number = float("nan")
+        if not math.isfinite(number) or not number.is_integer() or number < 0:
+            raise ValueError("%s: '%s' is not a whole number" % (header, text))
+        return int(number)
+    if kind == "float":
+        cleaned = re.sub(r"(?i)\b(?:rs|pkr)\b\.?|,|\s", "", text)
+        try:
+            number = float(cleaned)
+        except ValueError:
+            number = float("nan")
+        if not math.isfinite(number) or number < 0:
+            raise ValueError("%s: '%s' is not a valid amount" % (header, text))
+        return number
+    if kind == "bool":
+        low = text.lower()
+        if low in ("1", "yes", "y", "true", "t", "active", "paid"):
+            return True
+        if low in ("0", "no", "n", "false", "f", "inactive", "unpaid"):
+            return False
+        raise ValueError("%s: '%s' must be Yes or No" % (header, text))
+    if kind == "date":
+        if isinstance(value, datetime):
+            return value.date().isoformat()
+        if isinstance(value, date):
+            return value.isoformat()
+        parsed = _parse_with(text[:10] if re.match(r"\d{4}-\d{2}-\d{2}", text) else text, _DATE_FORMATS)
+        if not parsed:
+            raise ValueError("%s: '%s' is not a date (use YYYY-MM-DD)" % (header, text))
+        return parsed.date().isoformat()
+    if kind == "month":
+        if isinstance(value, (datetime, date)):
+            return value.strftime("%Y-%m")
+        parsed = _parse_with(text, _MONTH_FORMATS) or _parse_with(text[:10], ("%Y-%m-%d",))
+        if not parsed:
+            raise ValueError("%s: '%s' is not a month (use YYYY-MM)" % (header, text))
+        return parsed.strftime("%Y-%m")
+    if kind == "time":
+        if isinstance(value, (datetime, dt_time)):
+            return value.strftime("%H:%M")
+        match = re.fullmatch(r"(\d{1,2}):(\d{2})(?::\d{2})?", text)
+        if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
+            raise ValueError("%s: '%s' is not a time (use HH:MM)" % (header, text))
+        return "%02d:%s" % (int(match.group(1)), match.group(2))
+    if kind == "status":
+        for status in STATUSES:
+            if status.lower() == text.lower():
+                return status
+        raise ValueError("%s: '%s' must be one of %s" % (header, text, ", ".join(STATUSES)))
+    if kind == "gender":
+        for gender in ("Male", "Female", "Other"):
+            if gender.lower() == text.lower():
+                return gender
+        raise ValueError("%s: '%s' must be Male, Female or Other" % (header, text))
+    if kind == "role":
+        low = text.lower()
+        if low == "superadmin":
+            raise ValueError("%s: the superadmin role cannot be imported" % header)
+        if low not in IMPORT_ROLES:
+            raise ValueError("%s: '%s' must be one of %s" % (header, text, ", ".join(IMPORT_ROLES)))
+        return low
+    raise ValueError("Unknown column type %s" % kind)
+
+
+def _header_map(header_cells, columns):
+    lookup = {}
+    for col in columns:
+        for name in (col["header"], col["key"]) + col["aliases"]:
+            lookup.setdefault(_norm_header(name), col)
+    mapping, seen = {}, set()
+    for index, cell in enumerate(header_cells):
+        col = lookup.get(_norm_header(cell))
+        if col and col["key"] not in seen:
+            mapping[index] = col
+            seen.add(col["key"])
+    missing = [c["header"] for c in columns if c["required"] and c["key"] not in seen]
+    return mapping, missing
+
+
+def _read_xlsx(path):
+    try:
+        import openpyxl
+    except ImportError:
+        raise ImportFileError("Reading Excel files needs the openpyxl library.  Install it with:  "
+                              "pip install openpyxl")
+    try:
+        workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    except Exception as exc:
+        raise ImportFileError("The Excel file cannot be opened: %s" % exc)
+    tables = []
+    try:
+        for sheet in workbook.worksheets:
+            rows = []
+            for number, row in enumerate(sheet.iter_rows(values_only=True), start=1):
+                rows.append((number, list(row)))
+                if number > MAX_IMPORT_ROWS + 20:
+                    break
+            tables.append(("sheet '%s'" % sheet.title, rows))
+    finally:
+        workbook.close()
+    return tables
+
+
+def _read_docx(path):
+    try:
+        import docx
+    except ImportError:
+        raise ImportFileError("Reading Word files needs the python-docx library.  Install it with:  "
+                              "pip install python-docx")
+    try:
+        document = docx.Document(path)
+    except Exception as exc:
+        raise ImportFileError("The Word file cannot be opened: %s" % exc)
+    tables = []
+    for index, table in enumerate(document.tables, start=1):
+        rows = []
+        for number, row in enumerate(table.rows, start=1):
+            rows.append((number, [cell.text for cell in row.cells]))
+            if number > MAX_IMPORT_ROWS + 20:
+                break
+        tables.append(("table %d" % index, rows))
+    return tables
+
+
+def _read_csv(path):
+    try:
+        with open(path, "r", encoding="utf-8-sig", newline="") as fh:
+            sample = fh.read(4096)
+            fh.seek(0)
+            try:
+                dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+            except csv.Error:
+                dialect = csv.excel
+            rows = []
+            for number, row in enumerate(csv.reader(fh, dialect), start=1):
+                rows.append((number, row))
+                if number > MAX_IMPORT_ROWS + 20:
+                    break
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ImportFileError("The CSV file cannot be read: %s" % exc)
+    return [("the CSV file", rows)]
+
+
+def read_import_file(path, columns):
+    """Read a Word / Excel / CSV file and return (blocks, notes).
+    blocks = [(source, [(row_number, {column_key: raw_value})])]  - only tables whose header row
+    contains every required column; notes explain the tables that were skipped."""
+    if not path or not os.path.isfile(path):
+        raise ImportFileError("File not found: %s" % path)
+    if os.path.getsize(path) > MAX_IMPORT_FILE_MB * 1024 * 1024:
+        raise ImportFileError("The file is larger than %d MB." % MAX_IMPORT_FILE_MB)
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".xlsx", ".xlsm"):
+        tables = _read_xlsx(path)
+    elif ext == ".docx":
+        tables = _read_docx(path)
+    elif ext == ".csv":
+        tables = _read_csv(path)
+    elif ext in (".xls", ".doc"):
+        raise ImportFileError("Old %s files are not supported. Open the file and save it as %s."
+                              % (ext, ".xlsx" if ext == ".xls" else ".docx"))
+    else:
+        raise ImportFileError("Unsupported file type '%s'. Use .xlsx, .docx or .csv." % ext)
+    if not tables:
+        raise ImportFileError("The file contains no table or sheet.")
+
+    blocks, notes = [], []
+    for source, rows in tables:
+        found = None
+        best_missing = None
+        for index in range(min(len(rows), 15)):
+            mapping, missing = _header_map(rows[index][1], columns)
+            if mapping and not missing:
+                found = (index, mapping)
+                break
+            if mapping and (best_missing is None or len(missing) < len(best_missing)):
+                best_missing = missing
+        if not found:
+            if best_missing:
+                notes.append("Skipped %s: required column(s) missing: %s." % (source, ", ".join(best_missing)))
+            else:
+                notes.append("Skipped %s: no header row with the expected column names." % source)
+            continue
+        header_at, mapping = found
+        data = []
+        for number, cells in rows[header_at + 1:]:
+            record, blank = {}, True
+            for index, col in mapping.items():
+                value = cells[index] if index < len(cells) else None
+                if _cell_text(value) != "":
+                    blank = False
+                record[col["key"]] = value
+            if not blank:
+                data.append((number, record))
+        if data:
+            blocks.append((source, data))
+        else:
+            notes.append("Skipped %s: the header was found but there are no data rows." % source)
+    if not blocks:
+        expected = ", ".join(c["header"] + ("*" if c["required"] else "") for c in columns)
+        raise ImportFileError("No table in the file matches this import.\n%s\nExpected columns "
+                              "(* = required): %s" % ("\n".join(notes), expected))
+    if sum(len(data) for _s, data in blocks) > MAX_IMPORT_ROWS:
+        raise ImportFileError("The file has more than %d rows. Split it into smaller files." % MAX_IMPORT_ROWS)
+    return blocks, notes
+
+
+def write_import_template(path, label):
+    """Create an empty Excel (.xlsx) or Word (.docx) file with the right header row and one example row."""
+    columns = IMPORT_SPECS[label]["columns"]
+    headers = [c["header"] for c in columns]
+    example = [c["example"] for c in columns]
+    if path.lower().endswith(".docx"):
+        try:
+            import docx
+        except ImportError:
+            raise ImportFileError("Word templates need python-docx:  pip install python-docx")
+        document = docx.Document()
+        document.add_heading("Import template - %s" % label, level=1)
+        document.add_paragraph("Keep the header row. Required columns are: %s." % ", ".join(
+            c["header"] for c in columns if c["required"]))
+        table = document.add_table(rows=2, cols=len(headers))
+        table.style = "Table Grid"
+        for i, (head, sample) in enumerate(zip(headers, example)):
+            table.cell(0, i).text = head
+            table.cell(1, i).text = str(sample)
+        document.save(path)
+        return
+    try:
+        import openpyxl
+        from openpyxl.styles import Font
+    except ImportError:
+        raise ImportFileError("Excel templates need openpyxl:  pip install openpyxl")
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = label[:31]
+    sheet.append(headers)
+    sheet.append(example)
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+    for index, head in enumerate(headers, start=1):
+        sheet.column_dimensions[openpyxl.utils.get_column_letter(index)].width = max(14, len(head) + 4)
+    workbook.save(path)
 
 
 class Database:
@@ -1377,6 +1882,14 @@ class Database:
             self.conn.commit()
         except sqlite3.OperationalError:
             pass
+
+        # cancel order / return order: who, when and why (tokens and prescriptions)
+        for table, extra in (("tokens", ()), ("prescriptions", (("status", "'%s'" % RX_ACTIVE),))):
+            cols = [r["name"] for r in self.conn.execute("PRAGMA table_info(%s)" % table)]
+            for column, default in extra + (("status_reason", "''"), ("status_at", "''"), ("status_by", "''")):
+                if column not in cols:
+                    self.conn.execute("ALTER TABLE %s ADD COLUMN %s TEXT DEFAULT %s" % (table, column, default))
+        self.conn.commit()
 
         self.conn.execute(
             "UPDATE prescriptions SET doctor_name = ("
@@ -1607,6 +2120,229 @@ class Database:
 
     MIN_PASSWORD_LENGTH = 6
 
+    # ---- data import (Word / Excel / CSV) -----------------------------------------
+    def import_rows(self, label, rows, mode="skip", all_or_nothing=False, progress=None):
+        """Import validated rows into one table in a single transaction.
+        rows = [(row_number, {column_key: raw_cell})].  A bad row is rolled back on its own and
+        reported; with all_or_nothing the whole import is cancelled when any row is bad.
+        Returns {"added", "updated", "skipped", "errors": [(row_number, message)], "aborted"}."""
+        spec = IMPORT_SPECS[label]
+        handler = getattr(self, "_import_" + spec["table"])
+        result = {"added": 0, "updated": 0, "skipped": 0, "errors": [], "aborted": False}
+        ctx = self._import_context()
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN")
+        try:
+            for count, (row_number, raw) in enumerate(rows, start=1):
+                self.conn.execute("SAVEPOINT import_row")
+                try:
+                    rec = {}
+                    for col in spec["columns"]:
+                        rec[col["key"]] = _coerce(col["kind"], raw.get(col["key"]), col["header"])
+                        if rec[col["key"]] is None and col["required"]:
+                            raise ValueError("%s is required" % col["header"])
+                    outcome = handler(rec, mode, ctx)
+                    self.conn.execute("RELEASE import_row")
+                    result[outcome] += 1
+                except Exception as exc:                 # one bad row never stops the others
+                    self.conn.execute("ROLLBACK TO import_row")
+                    self.conn.execute("RELEASE import_row")
+                    result["errors"].append((row_number, str(exc) or exc.__class__.__name__))
+                if progress and count % 200 == 0:
+                    progress(count, len(rows))
+        except BaseException:
+            self.conn.rollback()
+            raise
+        if all_or_nothing and result["errors"]:
+            self.conn.rollback()
+            result.update(aborted=True, added=0, updated=0, skipped=0)
+        elif result["added"] or result["updated"]:
+            self._commit()                               # one commit -> one Google Drive upload
+        else:
+            self.conn.commit()
+        return result
+
+    def _import_context(self):
+        ctx = {"doctors": {}, "doctor_names": {}, "staff": {}, "staff_base": {}}
+        for row in self.conn.execute("SELECT id, name FROM doctors"):
+            ctx["doctors"][_norm_name(row["name"])] = row["id"]
+            ctx["doctor_names"][row["id"]] = row["name"]
+        for row in self.conn.execute("SELECT id, name, base_salary FROM staff"):
+            ctx["staff"].setdefault(row["name"].strip().lower(), []).append(row["id"])
+            ctx["staff_base"][row["id"]] = row["base_salary"]
+        return ctx
+
+    @staticmethod
+    def _import_doctor_id(ctx, name):
+        doctor_id = ctx["doctors"].get(_norm_name(name))
+        if not doctor_id:
+            raise ValueError("Doctor '%s' was not found - add or import the doctor first" % name)
+        return doctor_id
+
+    def _import_set(self, table, row_id, values):
+        """UPDATE only the columns that the file provided."""
+        values = {k: (int(v) if isinstance(v, bool) else v) for k, v in values.items() if v is not None}
+        if values:
+            self.conn.execute(
+                "UPDATE %s SET %s WHERE id=?" % (table, ", ".join("%s=?" % k for k in values)),
+                list(values.values()) + [row_id])
+
+    def _import_insert(self, table, values):
+        values = {k: (int(v) if isinstance(v, bool) else v) for k, v in values.items()}
+        self.conn.execute(
+            "INSERT INTO %s (%s) VALUES (%s)" % (table, ", ".join(values), ", ".join("?" * len(values))),
+            list(values.values()))
+
+    def _import_doctors(self, rec, mode, ctx):
+        row = self.conn.execute("SELECT id FROM doctors WHERE lower(name)=lower(?)", (rec["name"],)).fetchone()
+        if row:
+            if mode != "update":
+                return "skipped"
+            self._import_set("doctors", row["id"], {k: rec[k] for k in ("specialization", "room", "active")})
+            return "updated"
+        self._import_insert("doctors", {"name": rec["name"], "specialization": rec["specialization"] or "General",
+                                        "room": rec["room"] or "",
+                                        "active": True if rec["active"] is None else rec["active"]})
+        return "added"
+
+    def _import_medicines(self, rec, mode, ctx):
+        row = self.conn.execute("SELECT id FROM medicines WHERE lower(name)=lower(?)", (rec["name"],)).fetchone()
+        if row:
+            if mode != "update":
+                return "skipped"
+            self._import_set("medicines", row["id"], {k: rec[k] for k in ("category", "active")})
+            return "updated"
+        self._import_insert("medicines", {"name": rec["name"], "category": rec["category"] or "",
+                                          "active": True if rec["active"] is None else rec["active"]})
+        return "added"
+
+    def _import_tokens(self, rec, mode, ctx):
+        doctor_id = self._import_doctor_id(ctx, rec["doctor"])
+        if rec["age"] is not None and rec["age"] > 130:
+            raise ValueError("Age: %d is not realistic" % rec["age"])
+        row = self.conn.execute(
+            "SELECT id FROM tokens WHERE doctor_id=? AND visit_date=? AND token_no=?",
+            (doctor_id, rec["visit_date"], rec["token_no"])).fetchone()
+        if row:
+            if mode != "update":
+                return "skipped"
+            self._import_set("tokens", row["id"], {k: rec[k] for k in (
+                "patient_name", "age", "gender", "phone", "issued_at", "status", "notes", "status_reason")})
+            return "updated"
+        self._import_insert("tokens", {
+            "token_no": rec["token_no"], "patient_name": rec["patient_name"], "age": rec["age"],
+            "gender": rec["gender"], "phone": rec["phone"] or "", "doctor_id": doctor_id,
+            "visit_date": rec["visit_date"], "issued_at": rec["issued_at"] or datetime.now().strftime("%H:%M"),
+            "status": rec["status"] or STATUS_WAITING, "notes": rec["notes"] or "", "issued_by": "import",
+            "status_reason": rec["status_reason"] or ""})
+        return "added"
+
+    def _import_prescriptions(self, rec, mode, ctx):
+        doctor_id = self._import_doctor_id(ctx, rec["doctor"])
+        token = self.conn.execute(
+            "SELECT id FROM tokens WHERE doctor_id=? AND visit_date=? AND token_no=?",
+            (doctor_id, rec["visit_date"], rec["token_no"])).fetchone()
+        if not token:
+            raise ValueError("There is no token %d for %s on %s - import the Tokens first"
+                             % (rec["token_no"], rec["doctor"], rec["visit_date"]))
+        row = self.conn.execute(
+            "SELECT id FROM prescriptions WHERE token_id=? AND lower(medicine_name)=lower(?)",
+            (token["id"], rec["medicine"])).fetchone()
+        if row:
+            if mode != "update":
+                return "skipped"
+            self._import_set("prescriptions", row["id"], {k: rec[k] for k in (
+                "dosage", "frequency", "duration", "instructions")})
+            return "updated"
+        self._import_insert("prescriptions", {
+            "token_id": token["id"], "doctor_id": doctor_id, "doctor_name": ctx["doctor_names"][doctor_id],
+            "medicine_name": rec["medicine"], "dosage": rec["dosage"] or "", "frequency": rec["frequency"] or "",
+            "duration": rec["duration"] or "", "instructions": rec["instructions"] or "",
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "created_by": "import"})
+        return "added"
+
+    def _import_staff(self, rec, mode, ctx):
+        if rec["cnic"]:
+            row = self.conn.execute("SELECT id FROM staff WHERE cnic=?", (rec["cnic"],)).fetchone()
+        else:
+            row = self.conn.execute("SELECT id FROM staff WHERE lower(name)=lower(?)", (rec["name"],)).fetchone()
+        if row:
+            if mode != "update":
+                return "skipped"
+            self._import_set("staff", row["id"], {k: rec[k] for k in (
+                "name", "designation", "phone", "cnic", "address", "join_date", "base_salary", "active")})
+            return "updated"
+        self._import_insert("staff", {
+            "name": rec["name"], "designation": rec["designation"] or "", "phone": rec["phone"] or "",
+            "cnic": rec["cnic"] or "", "address": rec["address"] or "",
+            "join_date": rec["join_date"] or date.today().isoformat(),
+            "base_salary": rec["base_salary"] or 0.0,
+            "active": True if rec["active"] is None else rec["active"]})
+        return "added"
+
+    def _import_staff_salary(self, rec, mode, ctx):
+        ids = ctx["staff"].get(rec["staff"].strip().lower(), [])
+        if not ids:
+            raise ValueError("Staff member '%s' was not found - add or import the staff first" % rec["staff"])
+        if len(ids) > 1:
+            raise ValueError("Several staff members are named '%s' - rename one of them first" % rec["staff"])
+        staff_id = ids[0]
+        existing = self.get_salary(staff_id, rec["month"])
+        if existing and mode != "update":
+            return "skipped"
+        base = rec["base_salary"] if rec["base_salary"] is not None else (
+            existing["base_salary"] if existing else ctx["staff_base"][staff_id])
+        allowances = rec["allowances"] if rec["allowances"] is not None else (existing["allowances"] if existing else 0.0)
+        bonus = rec["bonus"] if rec["bonus"] is not None else (existing["bonus"] if existing else 0.0)
+        deductions = rec["deductions"] if rec["deductions"] is not None else (existing["deductions"] if existing else 0.0)
+        values = {"base_salary": base, "allowances": allowances, "bonus": bonus, "deductions": deductions,
+                  "net_salary": self._net(base, allowances, bonus, deductions)}
+        if rec["notes"] is not None:
+            values["notes"] = rec["notes"]
+        if rec["paid"] is not None:
+            values["paid"] = rec["paid"]
+            values["paid_date"] = (rec["paid_date"] or date.today().isoformat()) if rec["paid"] else ""
+        if existing:
+            self._import_set("staff_salary", existing["id"], values)
+            return "updated"
+        values.update(staff_id=staff_id, month=rec["month"])
+        values.setdefault("notes", "")
+        values.setdefault("paid", False)
+        values.setdefault("paid_date", "")
+        self._import_insert("staff_salary", values)
+        return "added"
+
+    def _import_users(self, rec, mode, ctx):
+        username = rec["username"].strip()
+        if username.lower() == SUPERADMIN_USERNAME:
+            raise ValueError("The superadmin account cannot be imported")
+        doctor_id = self._import_doctor_id(ctx, rec["linked_doctor"]) if rec["linked_doctor"] else None
+        if rec["role"] == "doctor" and not doctor_id:
+            raise ValueError("Linked Doctor is required for the doctor role")
+        if rec["password"] is not None and len(rec["password"]) < self.MIN_PASSWORD_LENGTH:
+            raise ValueError("Password must be at least %d characters" % self.MIN_PASSWORD_LENGTH)
+        row = self.conn.execute("SELECT * FROM users WHERE lower(username)=lower(?)", (username,)).fetchone()
+        if row:
+            if mode != "update":
+                return "skipped"
+            if row["role"] == "admin" and (rec["role"] != "admin" or rec["active"] is False):
+                raise ValueError("An admin cannot be demoted or deactivated by import - use the Users panel")
+            values = {"full_name": rec["full_name"], "role": rec["role"], "doctor_id": doctor_id,
+                      "active": rec["active"]}
+            if rec["password"]:
+                values["password_hash"], values["salt"] = hash_password(rec["password"])
+            self._import_set("users", row["id"], values)
+            return "updated"
+        if not rec["password"]:
+            raise ValueError("Password is required for a new user")
+        password_hash, salt = hash_password(rec["password"])
+        self._import_insert("users", {
+            "username": username, "password_hash": password_hash, "salt": salt,
+            "full_name": rec["full_name"] or "", "role": rec["role"], "doctor_id": doctor_id,
+            "active": True if rec["active"] is None else rec["active"]})
+        return "added"
+
+
     def list_login_accounts(self):
         """Every login including the hidden superadmin (used by the Change Password panel)."""
         return self.conn.execute(
@@ -1801,8 +2537,76 @@ class Database:
         return self.conn.execute(q, params).fetchall()
 
     def set_status(self, token_id, status):
+        row = self.conn.execute("SELECT status FROM tokens WHERE id=?", (token_id,)).fetchone()
+        if row and row["status"] in (STATUS_CANCELLED, STATUS_RETURNED):
+            raise ValueError("This token was %s, so its status can no longer be changed."
+                             % row["status"].lower())
         self.conn.execute("UPDATE tokens SET status=? WHERE id=?", (status, token_id))
         self._commit()
+
+    # ---- cancel order / return order (a reason is always stored) ---------------------
+    @staticmethod
+    def _clean_reason(reason):
+        reason = " ".join(str(reason or "").split())[:300]
+        if len(reason) < 3:
+            raise ValueError("Please give a reason (at least 3 characters).")
+        return _guard_text(reason)
+
+    def cancel_token(self, token_id, reason, user):
+        """Cancel the order of a token that is still Waiting or Serving; its active prescriptions
+        are cancelled with it."""
+        return self._close_token(token_id, STATUS_CANCELLED, reason, user,
+                                 (STATUS_WAITING, STATUS_SERVING), "A Waiting or Serving token", "cancelled")
+
+    def return_token(self, token_id, reason, user):
+        """Return the order of a token whose visit is Done; its active prescriptions are returned too."""
+        return self._close_token(token_id, STATUS_RETURNED, reason, user,
+                                 (STATUS_DONE,), "A Done token", "returned")
+
+    def _close_token(self, token_id, new_status, reason, user, allowed, who, verb):
+        reason = self._clean_reason(reason)
+        token = self.conn.execute("SELECT status FROM tokens WHERE id=?", (token_id,)).fetchone()
+        if not token:
+            raise ValueError("The token no longer exists.")
+        if token["status"] in (STATUS_CANCELLED, STATUS_RETURNED):
+            raise ValueError("This token was already %s." % token["status"].lower())
+        if token["status"] not in allowed:
+            raise ValueError("%s can be %s (this token is %s)." % (who, verb, token["status"]))
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.conn.execute("UPDATE tokens SET status=?, status_reason=?, status_at=?, status_by=? WHERE id=?",
+                          (new_status, reason, now, user, token_id))
+        self.conn.execute(
+            "UPDATE prescriptions SET status=?, status_reason=?, status_at=?, status_by=? "
+            "WHERE token_id=? AND status=?", (new_status, reason, now, user, token_id, RX_ACTIVE))
+        self._commit()
+
+    def cancel_prescription(self, token_id, reason, user):
+        return self._close_prescription(token_id, STATUS_CANCELLED, reason, user, "cancel")
+
+    def return_prescription(self, token_id, reason, user):
+        return self._close_prescription(token_id, STATUS_RETURNED, reason, user, "return")
+
+    def _close_prescription(self, token_id, new_status, reason, user, verb):
+        reason = self._clean_reason(reason)
+        active = self.conn.execute("SELECT COUNT(*) FROM prescriptions WHERE token_id=? AND status=?",
+                                   (token_id, RX_ACTIVE)).fetchone()[0]
+        if not active:
+            raise ValueError("There is no active prescription to %s for this patient." % verb)
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.conn.execute(
+            "UPDATE prescriptions SET status=?, status_reason=?, status_at=?, status_by=? "
+            "WHERE token_id=? AND status=?", (new_status, reason, now, user, token_id, RX_ACTIVE))
+        self._commit()
+        return active
+
+    @staticmethod
+    def prescription_state(prescriptions):
+        """'No' (none saved), 'Yes' (active) or 'Cancelled' / 'Returned'."""
+        if not prescriptions:
+            return "No"
+        if any(_row_value(p, "status", RX_ACTIVE) in (RX_ACTIVE, "") for p in prescriptions):
+            return "Yes"
+        return _row_value(prescriptions[0], "status", RX_ACTIVE)
 
     def delete_token(self, token_id):
         self.conn.execute("DELETE FROM prescriptions WHERE token_id=?", (token_id,))
@@ -1843,6 +2647,9 @@ class Database:
     # ---- prescriptions ------------------------------------------------------
     def add_prescription(self, token_id, doctor_id, medicine_name, dosage, frequency,
                           duration, instructions, created_by):
+        token = self.conn.execute("SELECT status FROM tokens WHERE id=?", (token_id,)).fetchone()
+        if token and token["status"] in (STATUS_CANCELLED, STATUS_RETURNED):
+            raise ValueError("This token was %s, so no medicine can be added." % token["status"].lower())
         doctor = self.get_doctor(doctor_id)
         doctor_name = doctor["name"] if doctor else ""
         self.conn.execute(
@@ -2045,19 +2852,20 @@ class Database:
     #           parameter count of the condition)
     REPORT_TABLES = {
         "Tokens / Visits": (
-            ("Date", "Token", "Patient", "Age", "Gender", "Phone", "Doctor", "Status", "Issued"),
+            ("Date", "Token", "Patient", "Age", "Gender", "Phone", "Doctor", "Status", "Issued",
+             "Reason (cancel / return)"),
             """SELECT t.visit_date, t.token_no, t.patient_name, t.age, t.gender, t.phone,
-                      d.name, t.status, t.issued_at
+                      d.name, t.status, t.issued_at, t.status_reason
                FROM tokens t JOIN doctors d ON d.id = t.doctor_id
                WHERE {where} ORDER BY t.visit_date, d.name, t.token_no""",
             "t.visit_date BETWEEN ? AND ?",
         ),
         "Prescriptions": (
             ("Date", "Token", "Patient", "Doctor", "Medicine", "Dosage", "Frequency",
-             "Duration", "Instructions"),
+             "Duration", "Instructions", "Status", "Reason (cancel / return)"),
             """SELECT substr(p.created_at, 1, 10), t.token_no, t.patient_name,
                       COALESCE(NULLIF(p.doctor_name, ''), d.name), p.medicine_name, p.dosage,
-                      p.frequency, p.duration, p.instructions
+                      p.frequency, p.duration, p.instructions, p.status, p.status_reason
                FROM prescriptions p
                LEFT JOIN tokens t ON t.id = p.token_id
                LEFT JOIN doctors d ON d.id = p.doctor_id
@@ -2444,6 +3252,8 @@ class TokenApp(tk.Tk):
             if self.is_superadmin:                     # password reset: superadmin only
                 self.tab_password = ttk.Frame(self.nb)
                 self.add_page(self.tab_password, "password")
+                self.tab_import = ttk.Frame(self.nb)   # data import: superadmin only
+                self.add_page(self.tab_import, "import")
             # Google Drive backup panel: every admin can connect Drive
             self.tab_drive = ttk.Frame(self.nb)
             self.add_page(self.tab_drive, "drive")
@@ -2476,6 +3286,8 @@ class TokenApp(tk.Tk):
             self.build_upgrade_tab()
         if hasattr(self, "tab_password"):
             self.build_password_tab()
+        if hasattr(self, "tab_import"):
+            self.build_import_tab()
         if hasattr(self, "tab_drive"):
             self.build_google_drive_tab()
 
@@ -2872,6 +3684,10 @@ class TokenApp(tk.Tk):
         ttk.Button(top, text="Mark Done", command=lambda: self.change_status(STATUS_DONE)).pack(side="left", padx=4)
         ttk.Button(top, text="Skip", command=lambda: self.change_status(STATUS_SKIPPED)).pack(side="left", padx=4)
         ttk.Button(top, text="Re-queue", command=lambda: self.change_status(STATUS_WAITING)).pack(side="left", padx=4)
+        ttk.Button(top, text="Cancel Order", command=lambda: self.token_order_action("cancel")).pack(
+            side="left", padx=(12, 4))
+        ttk.Button(top, text="Return Order", command=lambda: self.token_order_action("return")).pack(
+            side="left", padx=4)
         ttk.Button(top, text="Delete", command=self.delete_selected).pack(side="left", padx=4)
         ttk.Button(top, text="Export CSV", command=self.export_today).pack(side="right")
         ttk.Button(top, text="Refresh", command=self.refresh_queue).pack(side="right", padx=6)
@@ -2879,7 +3695,7 @@ class TokenApp(tk.Tk):
         self.lbl_stats = ttk.Label(self.tab_queue, text="", font=("Segoe UI", 10, "bold"))
         self.lbl_stats.pack(anchor="w", padx=16)
 
-        cols = ("token", "patient", "age", "gender", "phone", "doctor", "time", "status")
+        cols = ("token", "patient", "age", "gender", "phone", "doctor", "time", "status", "reason")
         self.tree = self._make_tree(self.tab_queue, cols)
 
     def _make_tree(self, parent, cols):
@@ -2890,11 +3706,12 @@ class TokenApp(tk.Tk):
             "token": ("Token", 70), "patient": ("Patient", 200), "age": ("Age", 55),
             "gender": ("Gender", 80), "phone": ("Phone", 130), "doctor": ("Doctor", 190),
             "time": ("Issued", 90), "date": ("Date", 100), "status": ("Status", 100),
+            "reason": ("Reason (cancel / return)", 230),
         }
         for c in cols:
             text, width = headings[c]
             tree.heading(c, text=text)
-            tree.column(c, width=width, anchor="center" if c != "patient" else "w")
+            tree.column(c, width=width, anchor="w" if c in ("patient", "reason") else "center")
         vsb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=vsb.set)
         tree.pack(side="left", fill="both", expand=True)
@@ -2902,6 +3719,8 @@ class TokenApp(tk.Tk):
         tree.tag_configure(STATUS_SERVING, background="#d6f5d6")
         tree.tag_configure(STATUS_DONE, foreground="#8a8a8a")
         tree.tag_configure(STATUS_SKIPPED, foreground="#c0392b")
+        tree.tag_configure(STATUS_CANCELLED, foreground="#c0392b", background="#fdeaea")
+        tree.tag_configure(STATUS_RETURNED, foreground="#9a5b00", background="#fdf3e1")
         return tree
 
     def refresh_doctor_lists(self):
@@ -2954,13 +3773,16 @@ class TokenApp(tk.Tk):
                 values=(
                     r["token_no"], r["patient_name"], r["age"] or "-", r["gender"] or "-",
                     r["phone"] or "-", r["doctor_name"], r["issued_at"][:5], r["status"],
+                    r["status_reason"] or "",
                 ),
                 tags=(r["status"],),
             )
         s = self.db.day_stats(today, doc_id)
         self.lbl_stats.config(
             text="Today  —  Total: %d    Waiting: %d    Serving: %d    Done: %d    Skipped: %d"
-            % (sum(s.values()), s[STATUS_WAITING], s[STATUS_SERVING], s[STATUS_DONE], s[STATUS_SKIPPED])
+                 "    Cancelled: %d    Returned: %d"
+            % (sum(s.values()), s[STATUS_WAITING], s[STATUS_SERVING], s[STATUS_DONE], s[STATUS_SKIPPED],
+               s[STATUS_CANCELLED], s[STATUS_RETURNED])
         )
 
     def selected_token_id(self):
@@ -2973,9 +3795,39 @@ class TokenApp(tk.Tk):
     def change_status(self, status):
         tid = self.selected_token_id()
         if tid:
-            self.db.set_status(tid, status)
+            try:
+                self.db.set_status(tid, status)
+            except ValueError as exc:
+                messagebox.showwarning("Cannot change", str(exc))
+                return
             self.refresh_queue()
             self.say("Token marked %s" % status)
+
+    def token_order_action(self, action):
+        """Cancel Order / Return Order for the token selected in Today's Queue (reason required)."""
+        tid = self.selected_token_id()
+        if not tid:
+            return
+        token = self.db.token_by_id(tid)
+        if not token:
+            return
+        cancel = action == "cancel"
+        reason = ReasonDialog.ask(
+            self, "Cancel Order" if cancel else "Return Order",
+            "%s token #%s - %s (%s)" % ("Cancel the order of" if cancel else "Return the order of",
+                                         token["token_no"], token["patient_name"], token["doctor_name"]),
+            CANCEL_TOKEN_REASONS if cancel else RETURN_TOKEN_REASONS,
+            "Cancel order" if cancel else "Return order")
+        if reason is None:
+            return
+        try:
+            (self.db.cancel_token if cancel else self.db.return_token)(tid, reason, self.user["username"])
+        except ValueError as exc:
+            messagebox.showwarning("Cannot %s" % action, str(exc))
+            return
+        self.refresh_queue()
+        self.refresh_prescription_print()
+        self.say("Token #%s %s" % (token["token_no"], "cancelled" if cancel else "returned"))
 
     def delete_selected(self):
         tid = self.selected_token_id()
@@ -3012,11 +3864,13 @@ class TokenApp(tk.Tk):
             return
         with open(path, "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
-            w.writerow(["Token", "Patient", "Age", "Gender", "Phone", "Doctor", "Date", "Issued", "Status", "Notes"])
+            w.writerow(["Token", "Patient", "Age", "Gender", "Phone", "Doctor", "Date", "Issued", "Status",
+                        "Notes", "Reason (cancel / return)"])
             for r in rows:
                 w.writerow([
                     r["token_no"], r["patient_name"], r["age"], r["gender"], r["phone"],
                     r["doctor_name"], r["visit_date"], r["issued_at"], r["status"], r["notes"],
+                    r["status_reason"],
                 ])
         self.say("Exported %d rows to %s" % (len(rows), path))
 
@@ -3037,6 +3891,12 @@ class TokenApp(tk.Tk):
         ttk.Button(top, text="Print Prescription", command=self.print_prescription).pack(
             side="right", padx=6
         )
+        ttk.Button(top, text="Return Order", command=lambda: self.rx_order_action("return")).pack(
+            side="right", padx=6
+        )
+        ttk.Button(top, text="Cancel Order", command=lambda: self.rx_order_action("cancel")).pack(
+            side="right", padx=6
+        )
 
         content = ttk.Frame(wrap)
         content.pack(fill="both", expand=True, pady=(10, 0))
@@ -3054,6 +3914,8 @@ class TokenApp(tk.Tk):
             self.prescription_print_tree.heading(column, text=heading)
             self.prescription_print_tree.column(column, width=width, anchor="center")
         self.prescription_print_tree.column("patient", anchor="w")
+        self.prescription_print_tree.tag_configure(STATUS_CANCELLED, foreground="#c0392b", background="#fdeaea")
+        self.prescription_print_tree.tag_configure(STATUS_RETURNED, foreground="#9a5b00", background="#fdf3e1")
         self.prescription_print_tree.pack(fill="both", expand=True)
         self.prescription_print_tree.bind(
             "<<TreeviewSelect>>", self.load_print_prescription
@@ -3116,9 +3978,48 @@ class TokenApp(tk.Tk):
                 "", "end", iid=str(row["id"]),
                 values=(
                     row["token_no"], row["patient_name"], row["doctor_name"],
-                    row["status"], "Yes" if prescriptions else "No",
+                    row["status"], self.db.prescription_state(prescriptions),
                 ),
+                tags=(self.db.prescription_state(prescriptions),),
             )
+
+    @staticmethod
+    def _rx_for_print(prescriptions):
+        """(rows to show, stamp) - active medicines when there are any, otherwise the cancelled /
+        returned ones with a (TITLE, reason) stamp."""
+        active = [p for p in prescriptions if _row_value(p, "status", RX_ACTIVE) in (RX_ACTIVE, "")]
+        if active or not prescriptions:
+            return active, None
+        first = prescriptions[0]
+        return list(prescriptions), (first["status"].upper(), _row_value(first, "status_reason"))
+
+    def rx_order_action(self, action):
+        """Cancel Order / Return Order for the prescription selected in Prescription Print."""
+        row, prescriptions = self.selected_print_prescription()
+        if not row:
+            return
+        cancel = action == "cancel"
+        reason = ReasonDialog.ask(
+            self, "Cancel Order" if cancel else "Return Order",
+            "%s for token #%s - %s (%s)" % (
+                "Cancel the prescription order" if cancel else "Return the prescription order",
+                row["token_no"], row["patient_name"], row["doctor_name"]),
+            CANCEL_RX_REASONS if cancel else RETURN_RX_REASONS,
+            "Cancel order" if cancel else "Return order")
+        if reason is None:
+            return
+        try:
+            (self.db.cancel_prescription if cancel else self.db.return_prescription)(
+                row["id"], reason, self.user["username"])
+        except ValueError as exc:
+            messagebox.showwarning("Cannot %s" % action, str(exc))
+            return
+        self.refresh_prescription_print()
+        try:
+            self.prescription_print_tree.selection_set(str(row["id"]))
+        except tk.TclError:
+            pass
+        self.say("Prescription of token #%s %s" % (row["token_no"], "cancelled" if cancel else "returned"))
 
     def selected_print_prescription(self):
         selection = self.prescription_print_tree.selection()
@@ -3132,12 +4033,17 @@ class TokenApp(tk.Tk):
         if not row:
             return
         self.preview_medicine_tree.delete(*self.preview_medicine_tree.get_children())
+        prescriptions, stamp = self._rx_for_print(prescriptions)
+        self.preview_title.config(
+            text="PRESCRIPTION" if not stamp else "PRESCRIPTION - ORDER %s" % stamp[0],
+            bg="#1d4e89" if not stamp else "#c0392b")
         if not prescriptions:
             self.preview_subtitle.config(text="No prescription has been saved for this patient yet.")
             self.preview_details.config(text="")
             self.preview_notes.config(text="")
             return
-        self.preview_subtitle.config(text="Clinic Prescription")
+        self.preview_subtitle.config(
+            text="Clinic Prescription" if not stamp else "Reason: %s" % (stamp[1] or "-"))
         self.preview_details.config(
             text="Patient: %s    Token: #%s\nDoctor: %s    Visit date: %s"
             % (row["patient_name"], row["token_no"], row["doctor_name"], row["visit_date"])
@@ -3157,6 +4063,7 @@ class TokenApp(tk.Tk):
 
     def save_print_prescription(self):
         row, prescriptions = self.selected_print_prescription()
+        prescriptions, stamp = self._rx_for_print(prescriptions) if prescriptions else ([], None)
         if not row or not prescriptions:
             messagebox.showinfo("Nothing to save", "This patient has no saved prescription.")
             return
@@ -3166,15 +4073,18 @@ class TokenApp(tk.Tk):
         )
         if path:
             with open(path, "w", encoding="utf-8") as fh:
+                if stamp:
+                    fh.write("*** ORDER %s ***\nReason: %s\n\n" % (stamp[0], stamp[1] or "-"))
                 fh.write(self.prescription_slip_text(row, prescriptions))
             self.say("Prescription slip saved to %s" % path)
 
     def print_prescription(self):
         row, prescriptions = self.selected_print_prescription()
+        prescriptions, stamp = self._rx_for_print(prescriptions) if prescriptions else ([], None)
         if not row or not prescriptions:
             messagebox.showinfo("Nothing to print", "This patient has no saved prescription.")
             return
-        self._print_html(self.prescription_html(row, prescriptions), "prescription_",
+        self._print_html(prescription_receipt_html(row, prescriptions, self.print_cfg, stamp), "prescription_",
                          "Prescription sent to the default printer", "prescription")
 
     def prescription_html(self, token, rows):
@@ -3590,6 +4500,8 @@ class TokenApp(tk.Tk):
             return
         rows = self.db.tokens_for(date.today().isoformat(), doc_id)
         for r in rows:
+            if r["status"] in (STATUS_CANCELLED, STATUS_RETURNED):
+                continue                      # cancelled / returned orders get no new medicines
             self._med_rows[str(r["id"])] = r
             self.med_patient_tree.insert(
                 "", "end", iid=str(r["id"]), values=(r["token_no"], r["patient_name"], r["status"])
@@ -3699,11 +4611,16 @@ class TokenApp(tk.Tk):
             messagebox.showinfo("Nothing to save", "Add at least one medicine first.")
             return
         doc_id = self.selected_med_token["doctor_id"]
-        for name, dose, freq, dur, inst in self.pending_meds:
-            self.db.add_prescription(
-                self.selected_med_token["id"], doc_id, name, dose, freq, dur, inst,
-                self.user["username"],
-            )
+        try:
+            for name, dose, freq, dur, inst in self.pending_meds:
+                self.db.add_prescription(
+                    self.selected_med_token["id"], doc_id, name, dose, freq, dur, inst,
+                    self.user["username"],
+                )
+        except ValueError as exc:
+            messagebox.showwarning("Cannot save", str(exc))
+            self.refresh_med_patients()
+            return
         self.pending_meds = []
         self.pending_tree.delete(*self.pending_tree.get_children())
         self.load_saved_prescriptions()
@@ -4001,7 +4918,7 @@ class TokenApp(tk.Tk):
             foreground="#6b7a8c",
         ).pack(anchor="w", padx=16)
 
-        cols = ("token", "patient", "age", "gender", "phone", "doctor", "date", "status")
+        cols = ("token", "patient", "age", "gender", "phone", "doctor", "date", "status", "reason")
         self.hist_tree = self._make_tree(self.tab_history, cols)
 
     def run_search(self):
@@ -4026,6 +4943,7 @@ class TokenApp(tk.Tk):
                 values=(
                     r["token_no"], r["patient_name"], r["age"] or "-", r["gender"] or "-",
                     r["phone"] or "-", r["doctor_name"], r["visit_date"], r["status"],
+                    r["status_reason"] or "",
                 ),
                 tags=(r["status"],),
             )
@@ -4830,6 +5748,208 @@ class TokenApp(tk.Tk):
         self.say("User removed")
 
     # ---- shutdown ---------------------------------------------------------
+    # ---- tab: import data from Word / Excel (superadmin only) ---------------------
+    def build_import_tab(self):
+        wrap = ttk.Frame(self.tab_import, padding=16)
+        wrap.pack(fill="both", expand=True)
+        form = ttk.LabelFrame(wrap, text="Import data from a Word, Excel or CSV file", padding=14)
+        form.pack(fill="x")
+
+        self.var_imp_table = tk.StringVar(value=list(IMPORT_SPECS)[0])
+        self.var_imp_file = tk.StringVar()
+        self.var_imp_mode = tk.StringVar(value="skip")
+        self.var_imp_strict = tk.IntVar(value=0)
+
+        ttk.Label(form, text="Table").grid(row=0, column=0, sticky="w")
+        self.cmb_imp_table = SearchCombobox(form, textvariable=self.var_imp_table, state="readonly",
+                                            width=28, values=list(IMPORT_SPECS))
+        self.cmb_imp_table.grid(row=0, column=1, sticky="w", padx=(10, 0), pady=4)
+        self.cmb_imp_table.bind("<<ComboboxSelected>>", lambda e: self._imp_table_changed())
+        ttk.Button(form, text="Save empty template...", command=self.save_import_template).grid(
+            row=0, column=2, padx=(14, 0))
+
+        self.lbl_imp_columns = ttk.Label(form, foreground="#44566a", wraplength=720, justify="left")
+        self.lbl_imp_columns.grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 8))
+
+        ttk.Label(form, text="File").grid(row=2, column=0, sticky="w")
+        ttk.Entry(form, textvariable=self.var_imp_file, width=62).grid(
+            row=2, column=1, sticky="w", padx=(10, 0), pady=4)
+        ttk.Button(form, text="Browse...", command=self.browse_import_file).grid(
+            row=2, column=2, padx=(14, 0))
+
+        ttk.Label(form, text="Rows that already exist").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        opts = ttk.Frame(form)
+        opts.grid(row=3, column=1, columnspan=2, sticky="w", padx=(10, 0), pady=(8, 0))
+        ttk.Radiobutton(opts, text="Skip them", value="skip", variable=self.var_imp_mode).pack(
+            side="left", padx=(0, 18))
+        ttk.Radiobutton(opts, text="Update them with the file's values", value="update",
+                        variable=self.var_imp_mode).pack(side="left")
+        ttk.Checkbutton(form, text="Cancel the whole import if any row has an error",
+                        variable=self.var_imp_strict).grid(
+            row=4, column=1, columnspan=2, sticky="w", padx=(10, 0), pady=(8, 0))
+
+        buttons = ttk.Frame(form)
+        buttons.grid(row=5, column=1, columnspan=2, sticky="w", padx=(10, 0), pady=(12, 0))
+        ttk.Button(buttons, text="Import data", command=self.import_data).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="Clear log", command=self._imp_clear_log).pack(side="left")
+
+        ttk.Label(
+            wrap, foreground="#6b7a8c", wraplength=900, justify="left",
+            text=("The first row of each Word table / Excel sheet must be the column names (any order, "
+                  "upper or lower case). Excel files may have several sheets and Word files several tables; "
+                  "every one that has the required columns is imported. Rows with a problem are skipped and "
+                  "every problem is printed in the terminal window the program was started from. Password "
+                  "cells are stored as hashes - delete the file afterwards."),
+        ).pack(anchor="w", pady=(10, 6))
+
+        logbox = ttk.LabelFrame(wrap, text="Import log", padding=6)
+        logbox.pack(fill="both", expand=True)
+        self.txt_imp_log = tk.Text(logbox, height=12, wrap="word", state="disabled",
+                                   font=("Consolas", 9), relief="flat", background="#f8fafc")
+        scroll = ttk.Scrollbar(logbox, command=self.txt_imp_log.yview)
+        self.txt_imp_log.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.txt_imp_log.pack(side="left", fill="both", expand=True)
+        self._imp_table_changed()
+
+    def _imp_table_changed(self):
+        spec = IMPORT_SPECS.get(self.var_imp_table.get())
+        if spec:
+            self.lbl_imp_columns.config(text="Columns (* = required): " + ", ".join(
+                c["header"] + ("*" if c["required"] else "") for c in spec["columns"]))
+
+    def _imp_log(self, text):
+        self.txt_imp_log.configure(state="normal")
+        self.txt_imp_log.insert("end", text + "\n")
+        self.txt_imp_log.see("end")
+        self.txt_imp_log.configure(state="disabled")
+
+    def _imp_clear_log(self):
+        self.txt_imp_log.configure(state="normal")
+        self.txt_imp_log.delete("1.0", "end")
+        self.txt_imp_log.configure(state="disabled")
+
+    def browse_import_file(self):
+        path = filedialog.askopenfilename(
+            title="Choose the Word, Excel or CSV file",
+            filetypes=[("Word, Excel or CSV", "*.xlsx *.xlsm *.docx *.csv"), ("Excel", "*.xlsx *.xlsm"),
+                       ("Word", "*.docx"), ("CSV", "*.csv"), ("All files", "*.*")])
+        if path:
+            self.var_imp_file.set(path)
+
+    def save_import_template(self):
+        label = self.var_imp_table.get()
+        path = filedialog.asksaveasfilename(
+            title="Save the empty template", defaultextension=".xlsx",
+            initialfile="import_%s.xlsx" % label.lower().replace(" ", "_"),
+            filetypes=[("Excel", "*.xlsx"), ("Word", "*.docx")])
+        if not path:
+            return
+        try:
+            write_import_template(path, label)
+        except (ImportFileError, OSError) as exc:
+            import_log("TEMPLATE ERROR [%s]: %s" % (label, exc))
+            messagebox.showerror("Template", str(exc))
+            return
+        self._imp_log("Template for %s saved: %s" % (label, path))
+
+    def import_data(self):
+        if not self.is_superadmin:                       # never trust the menu alone
+            messagebox.showerror("Not allowed", "Only the superadmin can import data.")
+            return
+        label = self.var_imp_table.get()
+        spec = IMPORT_SPECS.get(label)
+        path = self.var_imp_file.get().strip().strip('"')
+        if not spec:
+            messagebox.showwarning("Choose a table", "Choose the table to import into.")
+            return
+        if not path:
+            messagebox.showwarning("Choose a file", "Choose the Word, Excel or CSV file first.")
+            return
+        mode = self.var_imp_mode.get()
+        strict = bool(self.var_imp_strict.get())
+        if not messagebox.askyesno(
+                "Import data",
+                "Import %s from:\n%s\n\nExisting rows will be %s.\n%s\n\nContinue?" % (
+                    label, path, "updated" if mode == "update" else "skipped",
+                    "The whole import is cancelled if any row has an error." if strict else "")):
+            return
+
+        name = os.path.basename(path)
+        self._imp_log("--- %s  |  %s  |  %s" % (datetime.now().strftime("%H:%M:%S"), label, name))
+        wait = WaitingWindow(self, "Importing %s...\nPlease wait." % label)
+        totals = {"added": 0, "updated": 0, "skipped": 0, "errors": 0}
+        failed = ""
+        aborted = False
+        try:
+            blocks, notes = read_import_file(path, spec["columns"])
+            for note in notes:
+                self._imp_log(note)
+                import_log("IMPORT NOTE [%s] %s: %s" % (label, name, note))
+            for source, rows in blocks:
+                result = self.db.import_rows(
+                    label, rows, mode, strict,
+                    progress=lambda done, total: (wait.set_text("Importing %s... %d / %d" % (label, done, total)),
+                                                  wait.update()))
+                for key in ("added", "updated", "skipped"):
+                    totals[key] += result[key]
+                totals["errors"] += len(result["errors"])
+                aborted = aborted or result["aborted"]
+                for row_number, message in result["errors"]:
+                    import_log("IMPORT ERROR [%s] %s, %s, row %d: %s" % (label, name, source, row_number, message))
+                    if totals["errors"] <= 200:
+                        self._imp_log("  %s row %d: %s" % (source, row_number, message))
+                self._imp_log("%s: %d added, %d updated, %d skipped, %d with errors" % (
+                    source, result["added"], result["updated"], result["skipped"], len(result["errors"])))
+                if aborted:
+                    break
+        except ImportFileError as exc:
+            failed = str(exc)
+            import_log("IMPORT ERROR [%s] %s: %s" % (label, name, failed))
+        except Exception as exc:                          # never crash the program on a bad file
+            failed = "Unexpected error: %s" % exc
+            import_log("IMPORT ERROR [%s] %s: %s" % (label, name, failed))
+            try:
+                self.db.conn.rollback()
+            except Exception:
+                pass
+        finally:
+            wait.close()
+
+        if failed:
+            self._imp_log("FAILED: " + failed)
+            messagebox.showerror("Import failed", failed + "\n\n(The details are also in the terminal.)")
+            return
+        if aborted:
+            self._imp_log("Import cancelled - nothing was saved.")
+            messagebox.showwarning(
+                "Import cancelled", "%d row(s) had errors, so nothing was imported.\n"
+                "The errors are listed in the log and in the terminal." % totals["errors"])
+            return
+        if totals["errors"] > 200:
+            self._imp_log("... %d more error(s) are only in the terminal." % (totals["errors"] - 200))
+        summary = "%d added, %d updated, %d skipped, %d with errors" % (
+            totals["added"], totals["updated"], totals["skipped"], totals["errors"])
+        self._imp_log("Done: " + summary)
+        import_log("IMPORT DONE [%s] %s: %s" % (label, name, summary))
+        self._refresh_after_import()
+        self.say("Import finished - " + summary)
+        (messagebox.showwarning if totals["errors"] else messagebox.showinfo)(
+            "Import finished", summary + ("\n\nRows with errors were not imported. See the log and the terminal."
+                                          if totals["errors"] else ""))
+
+    def _refresh_after_import(self):
+        for name in ("refresh_doctor_lists", "refresh_doctor_table", "refresh_medicine_table",
+                     "refresh_medicine_combo", "refresh_staff_table", "refresh_salary_staff_list",
+                     "refresh_salary_table", "refresh_user_table", "refresh_queue",
+                     "refresh_prescription_print", "refresh_med_patients", "refresh_password_accounts"):
+            method = getattr(self, name, None)
+            if callable(method):
+                try:
+                    method()
+                except Exception as exc:
+                    import_log("Could not refresh %s after the import: %s" % (name, exc))
+
     # ---- tab: change password (superadmin only) ---------------------------------
     def build_password_tab(self):
         wrap = ttk.Frame(self.tab_password, padding=20)

@@ -15,6 +15,8 @@ Everything is in **`doctor_token_app_colorfull.py`**. Data is stored in a local 
 | Python **3.9 or newer** (checked with 3.11, 3.12 and 3.13) with **Tkinter** (Windows, macOS or Linux) | the program itself | python.org (the Windows installer includes Tkinter). Linux: `sudo apt install python3-tk` |
 | `pillow` *(optional)* | staff pictures in JPG / PNG / GIF / BMP. Without it only PNG and GIF work | `pip install pillow` |
 | `google-api-python-client`, `google-auth-httplib2`, `google-auth-oauthlib` *(optional)* | Google Drive backup | `pip install google-api-python-client google-auth-httplib2 google-auth-oauthlib` |
+| `openpyxl` *(optional)* | importing from Excel files, and Excel templates | `pip install openpyxl` |
+| `python-docx` *(optional)* | importing from Word files, and Word templates | `pip install python-docx` |
 | A Google account and an OAuth client JSON *(optional)* | Google Drive backup | see section 7 |
 | A web browser | print preview, and printing when the system has no direct "print" action for HTML files | any |
 | A printer (thermal roll, dot matrix, A4 ...) *(optional)* | printing tokens and prescriptions | any printer the operating system can use |
@@ -58,7 +60,7 @@ The `superadmin` account is hidden from the Users panel.
 
 | Role | Panels |
 |---|---|
-| **Superadmin** | everything an admin has, plus Users, Upgrade License, Change Password |
+| **Superadmin** | everything an admin has, plus Users, Upgrade License, Change Password, **Import Data** |
 | **Admin** | Issue Token, Today's Queue, Prescription Print, Print Settings, Add Medicine, Doctors, Medicines, History, Staff, Staff Salary, Date Reports, Google Drive. Also Users when no superadmin account exists |
 | **Receptionist** | Issue Token, Today's Queue, Prescription Print, Print Settings |
 | **Doctor** | Add Medicine, only for the patients of the linked doctor |
@@ -71,15 +73,32 @@ The `superadmin` account is hidden from the Users panel.
   Numbers start at 1 for each doctor each day and can never repeat. The last token is shown in a card with the
   number of patients ahead. Print the token or save the slip as a text file.
 * **Today's Queue**: pick a doctor and see today's tokens with live counts (total, waiting, serving, done, skipped).
-  Buttons: **Call Next**, **Print Token**, **Mark Done**, **Skip**, **Re-queue**, **Delete**, **Export CSV**, **Refresh**.
-* **Prescription Print**: list today's prescriptions, preview one, **Print Prescription** or **Save as text**.
+  Buttons: **Call Next**, **Print Token**, **Mark Done**, **Skip**, **Re-queue**, **Cancel Order**, **Return Order**,
+  **Delete**, **Export CSV**, **Refresh**. The list shows the reason of a cancelled or returned token.
+* **Prescription Print**: list today's prescriptions, preview one, **Print Prescription**, **Save as text**, **Cancel Order**
+  or **Return Order**.
+* **Cancel Order / Return Order**: every cancel or return asks for a **reason** (required, at least 3 characters). A
+  dialog offers common reasons to pick from, and you can edit the text or type your own. The reason, the user and the
+  time are saved.
+
+  | Panel | Cancel Order | Return Order |
+  |---|---|---|
+  | **Today's Queue** (token) | for a **Waiting** or **Serving** token: status becomes *Cancelled*; its active prescription is cancelled too | for a **Done** token: status becomes *Returned*; its active prescription is returned too |
+  | **Prescription Print** (prescription) | cancels the patient's active prescription only; the visit stays as it is | returns the patient's active prescription only (medicines returned) |
+
+  A cancelled or returned token cannot be re-queued, marked Done or Skipped again, and no new medicine can be added to
+  it; it disappears from the doctor's patient list. Printed slips and prescriptions of a cancelled or returned order show
+  a boxed **ORDER CANCELLED / ORDER RETURNED** stamp with the reason. The reason appears in the queue, History, the Date
+  Reports (Tokens / Visits and Prescriptions tables) and the CSV export. If a doctor adds a new medicine after a
+  prescription was cancelled, the new medicine is active and the cancelled ones stay on record.
 * **Add Medicine** (the doctor's prescription panel): choose a patient from today's list, search and select a medicine,
   enter dosage, frequency, duration and instructions, add it to the pending list and **Save Prescription**. The patient's
   status can be updated here. Saved items can be deleted, and the slip saved as text.
 * **Doctors**: add, edit or delete doctors (name, specialization, room, active).
 * **Medicines**: maintain the medicine catalog (name, category, active) with search. A new database starts with a
   built-in catalog of 166 common medicines.
-* **History**: search past visits by name or phone and by a From / To date, optionally filtered by doctor.
+* **History**: search past visits by name or phone and by a From / To date, optionally filtered by doctor. The status
+  and the cancel / return reason are shown.
 
 ### Staff
 
@@ -104,7 +123,42 @@ The `superadmin` account is hidden from the Users panel.
   Each registration code can be used **once**.
 * **Change Password** (superadmin only): choose any account, confirm with **your own** superadmin password, enter the
   new password twice (at least 6 characters).
+* **Import Data** (superadmin only): see the next section.
 * **Google Drive**: see section 7.
+
+### Import Data (superadmin only)
+
+Loads records from a **Word (.docx)**, **Excel (.xlsx)** or **CSV** file into any table.
+
+1. Open **Import Data**, choose the **table** from the dropdown list (Doctors, Medicines, Tokens, Prescriptions,
+   Staff, Staff Salary or Users). The columns for that table are listed on screen (`*` = required).
+2. Press **Save empty template...** to get an Excel or Word file with the right header row and one example row.
+3. **Browse...** to the filled-in file, choose what happens to rows that already exist (**Skip** them or **Update**
+   them), and press **Import data**.
+
+How it reads the file:
+
+* The first row of each Word table / Excel sheet must be the **column names**; the order does not matter and upper or
+  lower case is ignored. A few common alternatives are accepted (for example `Date` for `Visit Date`).
+* Every Excel sheet and every Word table that has all the required columns is imported; other sheets and tables are
+  skipped and the log says why. Old `.xls` / `.doc` files must first be saved as `.xlsx` / `.docx`.
+* Dates can be `YYYY-MM-DD`, `DD/MM/YYYY` or real Excel dates; months can be `2026-01` or `Jan 2026`; Yes / No columns
+  accept Yes, No, 1, 0, True, False, Active, Inactive. Amounts may contain commas or `Rs`.
+* Doctors and staff are matched by **name** (a leading "Dr." is ignored), so import **Doctors before Tokens**,
+  **Tokens before Prescriptions** and **Staff before Staff Salary**. The net salary is calculated automatically.
+* **Users:** a new user needs a password of at least 6 characters (stored as a hash; delete the file afterwards).
+  The `superadmin` account and the superadmin role can never be imported, and an existing admin cannot be demoted
+  or deactivated by an import.
+* Text that starts like a spreadsheet formula (`=`, `@` ...) is saved with a leading apostrophe so it cannot run as a
+  formula if the data is exported and opened in Excel later.
+* The whole file is one database transaction. A row with a problem is skipped on its own; tick **Cancel the whole
+  import if any row has an error** to import nothing unless every row is good. One Google Drive upload follows a
+  successful import.
+* **Every error is printed in the terminal** (standard error) that the program was started from, with the table, file,
+  sheet or table name and the **row number**, for example `IMPORT ERROR [Tokens] list.xlsx, sheet 'Jan', row 7:
+  Doctor 'Dr. Nobody' was not found`. The first 200 errors are also shown in the panel's log. Start the program with
+  `python doctor_token_app_colorfull.py` in a terminal (not `pythonw` or a double-click without a console) to see them.
+* Limits: 25 MB and 50 000 rows per file.
 
 ## 5. Interface
 
@@ -207,6 +261,8 @@ To move to a new computer, copy the program file, `meeting_token.db`, `print_set
 | Problem | Fix |
 |---|---|
 | "unable to open database file" | Delete an empty or damaged `meeting_token.db` in the `MeetingToken` folder and start again; the program creates the folder and all tables by itself. |
+| Import says it needs openpyxl or python-docx | Run `pip install openpyxl python-docx`. |
+| Import errors are not visible | Start the program from a terminal (`python doctor_token_app_colorfull.py`); the errors are printed there and the first 200 also appear in the Import Data log. |
 | Staff picture will not load | Install Pillow (`pip install pillow`) or use a PNG / GIF file. |
 | Google Drive says to install packages | Run `pip install -r requirements.txt`. |
 | Google sign-in is refused | Check the Drive API is enabled, the OAuth client type is **Desktop app**, and your account is a test user. |
