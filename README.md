@@ -60,9 +60,9 @@ The `superadmin` account is hidden from the Users panel.
 
 | Role | Panels |
 |---|---|
-| **Superadmin** | everything an admin has, plus Users, Upgrade License, Change Password, **Import Data** |
-| **Admin** | Issue Token, Today's Queue, Prescription Print, Print Settings, Add Medicine, Doctors, Medicines, History, Staff, Staff Salary, Date Reports, Google Drive. Also Users when no superadmin account exists |
-| **Receptionist** | Issue Token, Today's Queue, Prescription Print, Print Settings |
+| **Superadmin** | everything an admin has, plus Users, Upgrade License, Change Password, **Import Data**, **Archive & Clean-up** |
+| **Admin** | Issue Token, Today's Queue, Prescription Print, Print Settings, Receipts & Customers, Add Medicine, Doctors, Medicines, History, Staff, Staff Salary, Date Reports, Google Drive. Also Users when no superadmin account exists |
+| **Receptionist** | Issue Token, Today's Queue, Prescription Print, Print Settings, Receipts & Customers |
 | **Doctor** | Add Medicine, only for the patients of the linked doctor |
 
 ## 4. Features, panel by panel
@@ -125,6 +125,23 @@ The `superadmin` account is hidden from the Users panel.
   new password twice (at least 6 characters).
 * **Import Data** (superadmin only): see the next section.
 * **Google Drive**: see section 7.
+
+### Receipts & Customers (admin, receptionist, superadmin)
+
+Search and print both **live** and **archived** data in one place.
+
+* Choose the print style at the top: **Colorful** (table view) or **Simple**. Paper size and orientation come from Print Settings.
+* **Receipts** tab: search by patient, phone, doctor or token number; filter by source (*Live + Archived*, *Live only*, *Archived only*) and by From / To date. Print the **token receipt** or the **prescription** of the selected row (archived rows print exactly like live ones; cancelled / returned slips keep their stamp), or export the list to CSV.
+* **Customers** tab: a customer is a patient, identified by name (not case-sensitive) plus phone digits. Search, filter by *Active* / *Archived*, see the visit history of the selected customer, **print a customer card**, or export to CSV.
+
+### Archive & Clean-up (superadmin only)
+
+Keeps the live tables small without losing anything. Set two patterns - one for **receipts** (a token slip with its prescriptions) and one for **customers** - each as *keep the last Y years, M months, D days* (at least one day). Anything older is moved to the archive tables.
+
+* **Receipts** dated before the cut-off date move to `old_receipts`; their medicine lines are stored inside the row (`items`, JSON), so they can still be searched and printed.
+* **Customers** with no visit since the cut-off move to `old_customers` (name, phone, age, gender, first / last visit, visit count). Their remaining live receipts move with them.
+* **Save pattern** stores the settings, **Preview what would move** changes nothing, **Clean up now** asks for confirmation, saves a backup copy of the whole database to the `backups` folder (the newest 10 are kept), then moves the data in one all-or-nothing step. If anything fails, nothing is changed and the error is shown and printed in the terminal.
+* Nothing runs automatically: cleaning up is always a button press.
 
 ### Import Data (superadmin only)
 
@@ -236,7 +253,9 @@ The main folder is `%LOCALAPPDATA%\MeetingToken` on Windows (your home folder is
 
 | File | Content |
 |---|---|
-| `meeting_token.db` | the database: doctors, tokens, prescriptions, medicines, users, staff, salaries, licence |
+| `meeting_token.db` | the database: doctors, tokens, prescriptions, medicines, users, staff, salaries, licence, and the `old_receipts` / `old_customers` archive tables |
+| `archive_settings.json` | the saved Archive & Clean-up patterns |
+| `backups\` | automatic database copies made before each clean-up (newest 10 kept) |
 | `print_settings.json` | receipt style, paper size, orientation and terms text |
 | `google_drive_settings.json` | the saved OAuth JSON location and the Drive file id |
 | `google_drive_token.json` | the Google sign-in token (keep it private) |
@@ -271,6 +290,8 @@ To move to a new computer, copy the program file, `meeting_token.db`, `print_set
 
 ## 12. Known limits
 
+* Customers are matched by name and phone: the same person entered with a different spelling or number counts as two customers.
+* Archived receipts cannot be cancelled, returned or edited; they are read-only history.
 * The program is single-user per database file: run it on one computer at a time.
 * Google Drive is an **upload-only backup**, not a live shared database.
 * Printing goes through the system's HTML handler or the browser, so exact roll-paper behaviour depends on the printer driver.

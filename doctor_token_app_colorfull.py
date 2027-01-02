@@ -11,8 +11,11 @@
 #   superadmin   - everything an admin has, plus Users, Upgrade License,
 #                  Change Password and Import Data (Word / Excel / CSV into
 #                  any table; errors are printed in the terminal)
+#                  and Archive & Clean-up (move old receipts / customers to
+#                  old_receipts / old_customers, with an automatic backup)
 #   admin        - all clinic, staff, report and Google Drive panels
-#   receptionist - Issue Token, Today's Queue, Prescription Print, Print Settings
+#   receptionist - Issue Token, Today's Queue, Prescription Print, Print Settings,
+#                  Receipts & Customers (search / print live and archived)
 #                  (Cancel Order / Return Order asks for a reason)
 #   doctor       - Add Medicine for their own patients only
 #
@@ -154,6 +157,10 @@ PAGE_THEME = {
                  "title": "Change Password", "subtitle": "Superadmin only - set a new password for any login"},
     "import":   {"icon": "\U0001F4E5", "label": "Import Data",        "color": "#e17055",
                  "title": "Import Data", "subtitle": "Superadmin only - load Word, Excel or CSV data into any table"},
+    "rcsearch": {"icon": "\U0001F50E", "label": "Receipts & Customers", "color": "#00b894",
+                 "title": "Receipts & Customers", "subtitle": "Search live and archived receipts and customers, print colorful or simple"},
+    "archive":  {"icon": "\U0001F5C4", "label": "Archive & Clean-up",  "color": "#6c5ce7",
+                 "title": "Archive & Clean-up", "subtitle": "Superadmin only - keep recent receipts and customers, move older data to old_receipts / old_customers"},
     "drive":    {"icon": "\U0001F4BE", "label": "Google Drive",       "color": "#4285f4",
                  "title": "Google Drive Backup", "subtitle": "Connect Google Drive to keep a live database backup"},
 }
@@ -1667,6 +1674,102 @@ def write_import_template(path, label):
     workbook.save(path)
 
 
+# --------------------------------------------------------------------------
+# Archive: keep recent receipts / customers, move older data to old_receipts / old_customers
+# --------------------------------------------------------------------------
+ARCHIVE_SETTINGS_PATH = os.path.join(DB_FOLDER, "archive_settings.json")
+BACKUP_FOLDER = os.path.join(DB_FOLDER, "backups")
+KEEP_BACKUPS = 10
+DEFAULT_ARCHIVE_SETTINGS = {
+    "receipts": {"enabled": False, "years": 1, "months": 0, "days": 0},
+    "customers": {"enabled": False, "years": 2, "months": 0, "days": 0},
+}
+
+
+def load_archive_settings():
+    cfg = json.loads(json.dumps(DEFAULT_ARCHIVE_SETTINGS))
+    try:
+        with open(ARCHIVE_SETTINGS_PATH, "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+        for part, limits in (("receipts", (200, 2400, 73000)), ("customers", (200, 2400, 73000))):
+            block = saved.get(part, {})
+            cfg[part]["enabled"] = bool(block.get("enabled", False))
+            for key, top in zip(("years", "months", "days"), limits):
+                value = int(block.get(key, cfg[part][key]))
+                if 0 <= value <= top:
+                    cfg[part][key] = value
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return cfg
+
+
+def save_archive_settings(cfg):
+    try:
+        os.makedirs(os.path.dirname(ARCHIVE_SETTINGS_PATH), exist_ok=True)
+        with open(ARCHIVE_SETTINGS_PATH, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2)
+        return True
+    except OSError:
+        return False
+
+
+def archive_cutoff(years, months, days, today=None):
+    """The date YYYY-MM-DD that lies <years, months, days> before today. Records dated before it
+    are older than the keep period."""
+    years, months, days = int(years), int(months), int(days)
+    if min(years, months, days) < 0 or years + months + days <= 0:
+        raise ValueError("Keep at least 1 day (set the years, months or days to more than 0).")
+    today = today or date.today()
+    total = today.year * 12 + (today.month - 1) - years * 12 - months
+    year, month = divmod(total, 12)
+    month += 1
+    if year < 1:
+        raise ValueError("That period reaches back before year 1.")
+    day = min(today.day, calendar.monthrange(year, month)[1])
+    try:
+        return (date(year, month, day) - timedelta(days=days)).isoformat()
+    except OverflowError:
+        raise ValueError("That period reaches back before year 1.")
+
+
+def customer_key(name, phone):
+    """Customers are patients grouped by name + phone digits (same person = same key)."""
+    name = re.sub(r"\s+", " ", str(name or "").strip().lower())
+    return "%s|%s" % (name, re.sub(r"\D", "", str(phone or "")))
+
+
+def customer_card_html(customer, visits, cfg):
+    """Printable customer card: details and the visit history (colorful or simple)."""
+    rows = (("Name", customer["name"]), ("Phone", customer["phone"] or "-"),
+            ("Age", customer["age"] if customer["age"] is not None else "-"),
+            ("Gender", customer["gender"] or "-"), ("First visit", customer["first_visit"]),
+            ("Last visit", customer["last_visit"]), ("Total visits", customer["visits"]),
+            ("Status", customer["status"]))
+    shown = list(visits)[:300]
+    history = "".join("<tr><td>%s</td><td>#%s</td><td>%s</td><td>%s</td></tr>" % (
+        escape(str(v["visit_date"])), escape(str(v["token_no"])), escape(str(v["doctor_name"])),
+        escape(str(v["status"]))) for v in shown)
+    more = ('<div class="notes">Showing the latest %d of %d visits.</div>' % (len(shown), len(visits))
+            if len(visits) > len(shown) else "")
+    top = (
+        '<div class="head"><div class="clinic">CUSTOMER CARD</div>'
+        '<div class="caption">Doctor Meeting / Appointment Token Generator</div></div>'
+        '<div class="patient" style="margin-top:6px"><b>%s</b></div>'
+        '<table class="kv">%s</table>'
+        '<div class="notes"><b>Visit history</b></div>'
+        '<table class="med"><thead><tr><th>Date</th><th>Token</th><th>Doctor</th><th>Status</th></tr></thead>'
+        '<tbody>%s</tbody></table>%s'
+    ) % (escape(str(customer["name"])),
+         "".join("<tr><td>%s</td><td>%s</td></tr>" % (escape(k), escape(str(v))) for k, v in rows),
+         history, more)
+    bottom = '<div class="footer">Printed on %s</div>' % escape(datetime.now().strftime("%Y-%m-%d %H:%M"))
+    est = 120 + 9 * len(shown)
+    est *= 1 + max(0.0, 80 - print_page_size(cfg, 100)[0]) / 60.0
+    if cfg["style"] == "simple":
+        est *= 1.15
+    return _receipt_document(cfg, "Customer card - %s" % customer["name"], top, bottom, est)
+
+
 class Database:
     def __init__(self, path=DB_FILE):
         self.path = os.path.abspath(path)
@@ -1676,6 +1779,7 @@ class Database:
         os.makedirs(LICENSE_FOLDER, exist_ok=True)
         self.conn = sqlite3.connect(self.path)
         self.conn.row_factory = sqlite3.Row
+        self.conn.create_function("custkey", 2, customer_key, deterministic=True)
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS used_license_keys ("
@@ -1683,6 +1787,7 @@ class Database:
         )
         self.create_tables()
         self.migrate()
+        self.create_archive_tables()
         self.seed_doctors()
         self.seed_users()
         self.seed_medicines()
@@ -2119,6 +2224,267 @@ class Database:
         ).fetchall()
 
     MIN_PASSWORD_LENGTH = 6
+
+    # ---- archive: old_receipts / old_customers -----------------------------------------
+    def create_archive_tables(self):
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS old_receipts (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_id   INTEGER,
+                token_no      INTEGER NOT NULL,
+                patient_name  TEXT    NOT NULL,
+                age           INTEGER,
+                gender        TEXT,
+                phone         TEXT,
+                doctor_id     INTEGER,
+                doctor_name   TEXT    DEFAULT '',
+                visit_date    TEXT    NOT NULL,
+                issued_at     TEXT    DEFAULT '',
+                status        TEXT    DEFAULT '',
+                notes         TEXT    DEFAULT '',
+                status_reason TEXT    DEFAULT '',
+                status_at     TEXT    DEFAULT '',
+                status_by     TEXT    DEFAULT '',
+                issued_by     TEXT    DEFAULT '',
+                items         TEXT    DEFAULT '[]',
+                archived_at   TEXT    NOT NULL,
+                archived_by   TEXT    DEFAULT '',
+                batch         TEXT    DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_old_receipts_date ON old_receipts (visit_date);
+            CREATE INDEX IF NOT EXISTS idx_old_receipts_name ON old_receipts (patient_name);
+            CREATE TABLE IF NOT EXISTS old_customers (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_key  TEXT NOT NULL UNIQUE,
+                name          TEXT NOT NULL,
+                phone         TEXT DEFAULT '',
+                age           INTEGER,
+                gender        TEXT DEFAULT '',
+                first_visit   TEXT DEFAULT '',
+                last_visit    TEXT DEFAULT '',
+                visits        INTEGER DEFAULT 0,
+                last_doctor   TEXT DEFAULT '',
+                archived_at   TEXT NOT NULL,
+                archived_by   TEXT DEFAULT '',
+                batch         TEXT DEFAULT ''
+            );
+            """
+        )
+        self.conn.commit()
+
+    _CUSTOMER_ROWS = """
+        SELECT custkey(t.patient_name, t.phone) AS k, t.patient_name AS name, t.phone AS phone,
+               t.age AS age, t.gender AS gender, t.visit_date AS visit_date, d.name AS doctor, 1 AS live
+        FROM tokens t JOIN doctors d ON d.id = t.doctor_id
+        UNION ALL
+        SELECT custkey(o.patient_name, o.phone), o.patient_name, o.phone, o.age, o.gender,
+               o.visit_date, o.doctor_name, 0 FROM old_receipts o"""
+
+    def _customers(self, where="", params=()):
+        """Customers = patients grouped by name + phone, from live tokens and old_receipts."""
+        agg = {}
+        sql = "SELECT * FROM (%s)%s" % (self._CUSTOMER_ROWS, (" WHERE " + where) if where else "")
+        for key, name, phone, age, gender, visit_date, doctor, live in self.conn.execute(sql, params):
+            item = agg.get(key)
+            if item is None:
+                item = agg[key] = {"customer_key": key, "name": name, "phone": phone or "", "age": age,
+                                   "gender": gender or "", "first_visit": visit_date,
+                                   "last_visit": visit_date, "visits": 0, "live_visits": 0,
+                                   "last_doctor": doctor or ""}
+            item["visits"] += 1
+            item["live_visits"] += live
+            if visit_date < item["first_visit"]:
+                item["first_visit"] = visit_date
+            if visit_date >= item["last_visit"]:
+                item.update(last_visit=visit_date, last_doctor=doctor or "", name=name)
+                if phone:
+                    item["phone"] = phone
+                if age is not None:
+                    item["age"] = age
+                if gender:
+                    item["gender"] = gender
+        for item in agg.values():
+            item["status"] = "Active" if item["live_visits"] else "Archived"
+        return agg
+
+    def search_customers(self, term="", status="All", limit=2000):
+        if term:
+            like = "%%%s%%" % term
+            agg = self._customers("name LIKE ? OR phone LIKE ? OR k LIKE ?", (like, like, like.lower()))
+        else:
+            agg = self._customers()
+        rows = [c for c in agg.values() if status == "All" or c["status"] == status]
+        rows.sort(key=lambda c: (c["last_visit"], c["name"].lower()), reverse=True)
+        return rows[:limit], len(rows)
+
+    def customer_visits(self, key):
+        return self.conn.execute(
+            """SELECT * FROM (
+                 SELECT 'Live' AS source, t.id AS rid, t.token_no, t.visit_date, d.name AS doctor_name,
+                        t.status, t.status_reason, custkey(t.patient_name, t.phone) AS k
+                 FROM tokens t JOIN doctors d ON d.id = t.doctor_id
+                 UNION ALL
+                 SELECT 'Archived', o.id, o.token_no, o.visit_date, o.doctor_name, o.status,
+                        o.status_reason, custkey(o.patient_name, o.phone) FROM old_receipts o)
+               WHERE k = ? ORDER BY visit_date DESC, token_no DESC""", (key,)).fetchall()
+
+    def search_receipts(self, term="", source="Live + Archived", from_date=None, to_date=None, limit=1000):
+        parts = []
+        if source in ("Live + Archived", "Live only"):
+            parts.append("""SELECT 'Live' AS source, t.id AS rid, t.token_no, t.patient_name, t.phone,
+                                   d.name AS doctor_name, t.visit_date, t.status, t.status_reason
+                            FROM tokens t JOIN doctors d ON d.id = t.doctor_id""")
+        if source in ("Live + Archived", "Archived only"):
+            parts.append("""SELECT 'Archived' AS source, o.id AS rid, o.token_no, o.patient_name, o.phone,
+                                   o.doctor_name, o.visit_date, o.status, o.status_reason FROM old_receipts o""")
+        conds, params = [], []
+        if term:
+            like = "%%%s%%" % term
+            conds.append("(patient_name LIKE ? OR phone LIKE ? OR doctor_name LIKE ? OR CAST(token_no AS TEXT) = ?)")
+            params += [like, like, like, term.strip().lstrip("#")]
+        if from_date:
+            conds.append("visit_date >= ?")
+            params.append(from_date)
+        if to_date:
+            conds.append("visit_date <= ?")
+            params.append(to_date)
+        sql = "SELECT * FROM (%s)" % " UNION ALL ".join(parts)
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        sql += " ORDER BY visit_date DESC, doctor_name, token_no DESC LIMIT ?"
+        return self.conn.execute(sql, params + [limit]).fetchall()
+
+    def receipt_for_print(self, source, receipt_id):
+        """(token, prescription rows) of a live or archived receipt, ready for the receipt printers."""
+        if source == "Live":
+            token = self.token_by_id(receipt_id)
+            return token, (self.prescriptions_for_token(receipt_id) if token else [])
+        row = self.conn.execute("SELECT * FROM old_receipts WHERE id=?", (receipt_id,)).fetchone()
+        if not row:
+            return None, []
+        try:
+            items = json.loads(row["items"] or "[]")
+        except ValueError:
+            items = []
+        return dict(row), [dict(item) for item in items]
+
+    def archive_counts(self):
+        one = lambda sql: self.conn.execute(sql).fetchone()[0]
+        return {"live_receipts": one("SELECT COUNT(*) FROM tokens"),
+                "old_receipts": one("SELECT COUNT(*) FROM old_receipts"),
+                "old_customers": one("SELECT COUNT(*) FROM old_customers")}
+
+    def archive_plan(self, cfg):
+        """What the saved patterns would move right now (nothing is changed)."""
+        plan = {"cutoff_receipts": None, "cutoff_customers": None, "token_ids": set(),
+                "receipt_rule_ids": 0, "customers": [], "customer_extra_ids": 0}
+        rule = cfg["receipts"]
+        if rule["enabled"]:
+            plan["cutoff_receipts"] = archive_cutoff(rule["years"], rule["months"], rule["days"])
+            ids = [r[0] for r in self.conn.execute("SELECT id FROM tokens WHERE visit_date < ?",
+                                                    (plan["cutoff_receipts"],))]
+            plan["token_ids"].update(ids)
+            plan["receipt_rule_ids"] = len(ids)
+        rule = cfg["customers"]
+        if rule["enabled"]:
+            cutoff = plan["cutoff_customers"] = archive_cutoff(rule["years"], rule["months"], rule["days"])
+            known = {r[0] for r in self.conn.execute("SELECT customer_key FROM old_customers")}
+            due = {k: c for k, c in self._customers().items() if c["last_visit"] < cutoff}
+            plan["customers"] = [c for k, c in due.items() if k not in known or c["live_visits"]]
+            keys = {c["customer_key"] for c in plan["customers"]}
+            before = len(plan["token_ids"])
+            for row in self.conn.execute("SELECT id, patient_name, phone FROM tokens WHERE visit_date < ?",
+                                         (cutoff,)):
+                if customer_key(row["patient_name"], row["phone"]) in keys:
+                    plan["token_ids"].add(row["id"])
+            plan["customer_extra_ids"] = len(plan["token_ids"]) - before
+        ids = list(plan["token_ids"])
+        plan["prescription_rows"] = 0
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            plan["prescription_rows"] += self.conn.execute(
+                "SELECT COUNT(*) FROM prescriptions WHERE token_id IN (%s)" % ",".join("?" * len(chunk)),
+                chunk).fetchone()[0]
+        return plan
+
+    def backup_database(self):
+        """Copy the whole database to backups/ with SQLite's own backup API; keep the newest ones."""
+        os.makedirs(BACKUP_FOLDER, exist_ok=True)
+        self.conn.commit()
+        path = os.path.join(BACKUP_FOLDER, "meeting_token_before_cleanup_%s.db"
+                            % datetime.now().strftime("%Y%m%d_%H%M%S"))
+        target = sqlite3.connect(path)
+        try:
+            self.conn.backup(target)
+        finally:
+            target.close()
+        old = sorted(f for f in os.listdir(BACKUP_FOLDER) if f.startswith("meeting_token_before_cleanup_"))
+        for name in old[:-KEEP_BACKUPS]:
+            try:
+                os.remove(os.path.join(BACKUP_FOLDER, name))
+            except OSError:
+                pass
+        return path
+
+    def archive_run(self, cfg, user):
+        """Back up, then move the planned receipts and customers to old_receipts / old_customers in
+        one transaction. Returns a summary dict; raises on any problem (nothing is changed then)."""
+        plan = self.archive_plan(cfg)
+        if not plan["token_ids"] and not plan["customers"]:
+            return {"moved_receipts": 0, "moved_prescriptions": 0, "customers": 0, "backup": None}
+        backup = self.backup_database()
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        batch = datetime.now().strftime("%Y%m%d-%H%M%S")
+        moved = lines = 0
+        try:
+            if not self.conn.in_transaction:
+                self.conn.execute("BEGIN")
+            ids = sorted(plan["token_ids"])
+            for start in range(0, len(ids), 400):
+                chunk = ids[start:start + 400]
+                marks = ",".join("?" * len(chunk))
+                tokens = self.conn.execute(
+                    "SELECT t.*, d.name AS doctor_name_full FROM tokens t JOIN doctors d ON d.id = t.doctor_id "
+                    "WHERE t.id IN (%s)" % marks, chunk).fetchall()
+                items = {}
+                for p in self.conn.execute(
+                        "SELECT * FROM prescriptions WHERE token_id IN (%s) ORDER BY id" % marks, chunk):
+                    items.setdefault(p["token_id"], []).append(dict(p))
+                    lines += 1
+                records = [(
+                    t["id"], t["token_no"], t["patient_name"], t["age"], t["gender"], t["phone"],
+                    t["doctor_id"], t["doctor_name_full"], t["visit_date"], t["issued_at"], t["status"],
+                    t["notes"], t["status_reason"], t["status_at"], t["status_by"], _row_value(t, "issued_by"),
+                    json.dumps(items.get(t["id"], []), ensure_ascii=False), now, user, batch)
+                    for t in tokens]
+                if len(records) != len(chunk):
+                    raise RuntimeError("Archive check failed: %d receipts expected, %d read." % (len(chunk), len(records)))
+                self.conn.executemany(
+                    """INSERT INTO old_receipts (original_id, token_no, patient_name, age, gender, phone,
+                       doctor_id, doctor_name, visit_date, issued_at, status, notes, status_reason, status_at,
+                       status_by, issued_by, items, archived_at, archived_by, batch)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", records)
+                self.conn.execute("DELETE FROM prescriptions WHERE token_id IN (%s)" % marks, chunk)
+                if self.conn.execute("DELETE FROM tokens WHERE id IN (%s)" % marks, chunk).rowcount != len(chunk):
+                    raise RuntimeError("Archive check failed: some receipts could not be removed.")
+                moved += len(chunk)
+            for c in plan["customers"]:
+                self.conn.execute(
+                    """INSERT OR REPLACE INTO old_customers (customer_key, name, phone, age, gender, first_visit,
+                       last_visit, visits, last_doctor, archived_at, archived_by, batch)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (c["customer_key"], c["name"], c["phone"], c["age"], c["gender"], c["first_visit"],
+                     c["last_visit"], c["visits"], c["last_doctor"], now, user, batch))
+            if self.conn.execute("SELECT COUNT(*) FROM old_receipts WHERE batch=?", (batch,)).fetchone()[0] != moved:
+                raise RuntimeError("Archive check failed: the old_receipts count does not match.")
+        except BaseException:
+            self.conn.rollback()
+            raise
+        self._commit()                                  # one commit -> one Google Drive upload
+        return {"moved_receipts": moved, "moved_prescriptions": lines, "customers": len(plan["customers"]),
+                "backup": backup}
+
 
     # ---- data import (Word / Excel / CSV) -----------------------------------------
     def import_rows(self, label, rows, mode="skip", all_or_nothing=False, progress=None):
@@ -3196,6 +3562,7 @@ class TokenApp(tk.Tk):
             self.role == "admin" and not self.db.has_superadmin()
         )
         self.print_cfg = load_print_settings()
+        self.archive_cfg = load_archive_settings()
         self.drive_sync = GoogleDriveSync()
         self._drive_busy = False
         self._drive_dirty = False
@@ -3227,6 +3594,8 @@ class TokenApp(tk.Tk):
             self.add_page(self.tab_prescription_print, "print")
             self.tab_printset = ttk.Frame(self.nb)
             self.add_page(self.tab_printset, "printset")
+            self.tab_rcsearch = ttk.Frame(self.nb)
+            self.add_page(self.tab_rcsearch, "rcsearch")
         if self.role in ("admin", "doctor"):
             self.tab_meds = ttk.Frame(self.nb)
             self.add_page(self.tab_meds, "meds")
@@ -3254,6 +3623,8 @@ class TokenApp(tk.Tk):
                 self.add_page(self.tab_password, "password")
                 self.tab_import = ttk.Frame(self.nb)   # data import: superadmin only
                 self.add_page(self.tab_import, "import")
+                self.tab_archive = ttk.Frame(self.nb)  # archive & clean-up: superadmin only
+                self.add_page(self.tab_archive, "archive")
             # Google Drive backup panel: every admin can connect Drive
             self.tab_drive = ttk.Frame(self.nb)
             self.add_page(self.tab_drive, "drive")
@@ -3288,6 +3659,10 @@ class TokenApp(tk.Tk):
             self.build_password_tab()
         if hasattr(self, "tab_import"):
             self.build_import_tab()
+        if hasattr(self, "tab_archive"):
+            self.build_archive_tab()
+        if hasattr(self, "tab_rcsearch"):
+            self.build_rcsearch_tab()
         if hasattr(self, "tab_drive"):
             self.build_google_drive_tab()
 
@@ -3406,6 +3781,11 @@ class TokenApp(tk.Tk):
             self.run_report(quiet=True)
         elif hasattr(self, "tab_password") and current == str(self.tab_password):
             self.refresh_password_accounts()
+        elif hasattr(self, "tab_archive") and current == str(self.tab_archive):
+            self.refresh_archive_counts()
+        elif hasattr(self, "tab_rcsearch") and current == str(self.tab_rcsearch):
+            self.search_rc_receipts()
+            self.search_rc_customers()
         elif hasattr(self, "tab_salary") and current == str(self.tab_salary):
             self.refresh_salary_staff_list()
             self.refresh_salary_table()
@@ -5942,13 +6322,468 @@ class TokenApp(tk.Tk):
         for name in ("refresh_doctor_lists", "refresh_doctor_table", "refresh_medicine_table",
                      "refresh_medicine_combo", "refresh_staff_table", "refresh_salary_staff_list",
                      "refresh_salary_table", "refresh_user_table", "refresh_queue",
-                     "refresh_prescription_print", "refresh_med_patients", "refresh_password_accounts"):
+                     "refresh_prescription_print", "refresh_med_patients", "refresh_password_accounts",
+                     "refresh_archive_counts", "search_rc_receipts", "search_rc_customers"):
             method = getattr(self, name, None)
             if callable(method):
                 try:
                     method()
                 except Exception as exc:
                     import_log("Could not refresh %s after the import: %s" % (name, exc))
+
+    # ---- tab: archive & clean-up (superadmin only) ---------------------------------
+    def build_archive_tab(self):
+        wrap = ttk.Frame(self.tab_archive, padding=16)
+        wrap.pack(fill="both", expand=True)
+        ttk.Label(
+            wrap, foreground="#44566a", wraplength=900, justify="left",
+            text=("Keep the recent data in the live tables and move older data to the archive tables "
+                  "(old_receipts and old_customers). Receipts are token slips with their prescriptions; "
+                  "customers are patients grouped by name and phone. A customer's remaining live receipts "
+                  "move with the customer. Nothing is deleted without being saved: a backup copy of the "
+                  "database is made first and the move runs as one all-or-nothing step."),
+        ).pack(anchor="w", pady=(0, 10))
+
+        self._arch_vars = {}
+        boxes = ttk.Frame(wrap)
+        boxes.pack(fill="x")
+        for column, (part, title) in enumerate((("receipts", "Receipts - keep the last ..."),
+                                                ("customers", "Customers - keep those active in the last ..."))):
+            frame = ttk.LabelFrame(boxes, text=title, padding=12)
+            frame.grid(row=0, column=column, sticky="nsew", padx=(0, 12) if column == 0 else 0)
+            boxes.columnconfigure(column, weight=1)
+            block = self.archive_cfg[part]
+            variables = {"enabled": tk.IntVar(value=int(block["enabled"]))}
+            ttk.Checkbutton(frame, text="Use this pattern", variable=variables["enabled"],
+                            command=self._arch_changed).grid(row=0, column=0, columnspan=6, sticky="w")
+            for i, (key, label, top) in enumerate((("years", "Years", 200), ("months", "Months", 2400),
+                                                   ("days", "Days", 73000))):
+                variables[key] = tk.StringVar(value=str(block[key]))
+                ttk.Label(frame, text=label).grid(row=1, column=i * 2, sticky="w", pady=(10, 0),
+                                                  padx=(0 if i == 0 else 14, 4))
+                spin = ttk.Spinbox(frame, from_=0, to=top, width=7, textvariable=variables[key],
+                                   command=self._arch_changed)
+                spin.grid(row=1, column=i * 2 + 1, pady=(10, 0))
+                variables[key].trace_add("write", lambda *a: self._arch_changed())
+            variables["label"] = ttk.Label(frame, foreground="#6b7a8c", wraplength=380, justify="left")
+            variables["label"].grid(row=2, column=0, columnspan=6, sticky="w", pady=(10, 0))
+            self._arch_vars[part] = variables
+
+        buttons = ttk.Frame(wrap)
+        buttons.pack(anchor="w", pady=(12, 0))
+        ttk.Button(buttons, text="Save pattern", command=self.save_archive_pattern).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="Preview what would move", command=self.preview_archive).pack(
+            side="left", padx=(0, 8))
+        ttk.Button(buttons, text="Clean up now (backup + archive)", command=self.run_archive).pack(side="left")
+
+        self.lbl_arch_counts = ttk.Label(wrap, font=("Segoe UI", 10, "bold"))
+        self.lbl_arch_counts.pack(anchor="w", pady=(14, 4))
+        logbox = ttk.LabelFrame(wrap, text="Log", padding=6)
+        logbox.pack(fill="both", expand=True)
+        self.txt_arch_log = tk.Text(logbox, height=10, wrap="word", state="disabled",
+                                    font=("Consolas", 9), relief="flat", background="#f8fafc")
+        scroll = ttk.Scrollbar(logbox, command=self.txt_arch_log.yview)
+        self.txt_arch_log.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.txt_arch_log.pack(side="left", fill="both", expand=True)
+        self._arch_ready = True
+        self._arch_changed(save=False)
+        self.refresh_archive_counts()
+
+    def _arch_log(self, text):
+        self.txt_arch_log.configure(state="normal")
+        self.txt_arch_log.insert("end", text + "\n")
+        self.txt_arch_log.see("end")
+        self.txt_arch_log.configure(state="disabled")
+
+    def _arch_read(self):
+        """Read the boxes into a settings dict; ValueError when a box is not a number."""
+        cfg = {}
+        for part, variables in self._arch_vars.items():
+            block = {"enabled": bool(variables["enabled"].get())}
+            for key in ("years", "months", "days"):
+                text = variables[key].get().strip() or "0"
+                if not text.isdigit():
+                    raise ValueError("%s: '%s' is not a whole number." % (key.capitalize(), text))
+                block[key] = int(text)
+            cfg[part] = block
+        return cfg
+
+    def _arch_changed(self, save=False):
+        if not getattr(self, "_arch_ready", False):
+            return
+        for part, variables in self._arch_vars.items():
+            try:
+                block = self._arch_read()[part]
+                cutoff = archive_cutoff(block["years"], block["months"], block["days"])
+                text = ("Keeps the last %d year(s), %d month(s), %d day(s). Records dated before %s are older."
+                        % (block["years"], block["months"], block["days"], cutoff))
+                if not block["enabled"]:
+                    text += "  (pattern switched off)"
+            except ValueError as exc:
+                text = str(exc)
+            variables["label"].config(text=text)
+
+    def refresh_archive_counts(self):
+        if not hasattr(self, "lbl_arch_counts"):
+            return
+        c = self.db.archive_counts()
+        self.lbl_arch_counts.config(text="Live receipts: %d     Archived receipts (old_receipts): %d     "
+                                         "Archived customers (old_customers): %d"
+                                    % (c["live_receipts"], c["old_receipts"], c["old_customers"]))
+
+    def _arch_settings(self):
+        """Validated settings from the boxes, or None after showing the problem."""
+        try:
+            cfg = self._arch_read()
+            for part in ("receipts", "customers"):
+                block = cfg[part]
+                if block["enabled"]:
+                    archive_cutoff(block["years"], block["months"], block["days"])
+            return cfg
+        except ValueError as exc:
+            messagebox.showwarning("Check the pattern", str(exc))
+            return None
+
+    def save_archive_pattern(self):
+        cfg = self._arch_settings()
+        if cfg is None:
+            return
+        self.archive_cfg = cfg
+        if save_archive_settings(cfg):
+            self._arch_log("Pattern saved.")
+            self.say("Archive pattern saved")
+        else:
+            messagebox.showerror("Save failed", "The archive settings file could not be written.")
+
+    def _arch_summary(self, plan):
+        lines = []
+        if plan["cutoff_receipts"]:
+            lines.append("Receipts dated before %s: %d" % (plan["cutoff_receipts"], plan["receipt_rule_ids"]))
+        if plan["cutoff_customers"]:
+            lines.append("Customers with no visit since %s: %d (their %d extra live receipt(s) move too)"
+                         % (plan["cutoff_customers"], len(plan["customers"]), plan["customer_extra_ids"]))
+        lines.append("Total: %d receipt(s) with %d medicine line(s) and %d customer(s) would move."
+                     % (len(plan["token_ids"]), plan["prescription_rows"], len(plan["customers"])))
+        return lines
+
+    def preview_archive(self):
+        if not self.is_superadmin:
+            return
+        cfg = self._arch_settings()
+        if cfg is None:
+            return
+        if not (cfg["receipts"]["enabled"] or cfg["customers"]["enabled"]):
+            messagebox.showinfo("Nothing switched on", "Tick 'Use this pattern' for receipts or customers first.")
+            return
+        plan = self.db.archive_plan(cfg)
+        self._arch_log("--- Preview  %s" % datetime.now().strftime("%H:%M:%S"))
+        for line in self._arch_summary(plan):
+            self._arch_log("  " + line)
+
+    def run_archive(self):
+        if not self.is_superadmin:                       # never trust the menu alone
+            messagebox.showerror("Not allowed", "Only the superadmin can clean up the database.")
+            return
+        cfg = self._arch_settings()
+        if cfg is None:
+            return
+        if not (cfg["receipts"]["enabled"] or cfg["customers"]["enabled"]):
+            messagebox.showinfo("Nothing switched on", "Tick 'Use this pattern' for receipts or customers first.")
+            return
+        plan = self.db.archive_plan(cfg)
+        if not plan["token_ids"] and not plan["customers"]:
+            self._arch_log("Nothing is older than the pattern - nothing to move.")
+            messagebox.showinfo("Clean up", "Nothing is older than the pattern, so nothing needs to move.")
+            return
+        if not messagebox.askyesno(
+                "Clean up and archive",
+                "\n".join(self._arch_summary(plan)) +
+                "\n\nA backup copy of the whole database is saved first. The data is then moved to the "
+                "old_receipts / old_customers tables and removed from the live tables.\n\nContinue?"):
+            return
+        self.archive_cfg = cfg
+        save_archive_settings(cfg)
+        wait = WaitingWindow(self, "Backing up and moving old data...\nPlease wait.")
+        result, failed = None, ""
+        try:
+            result = self.db.archive_run(cfg, self.user["username"])
+        except Exception as exc:
+            failed = str(exc) or exc.__class__.__name__
+            import_log("ARCHIVE ERROR: %s" % failed)
+        finally:
+            wait.close()
+        if failed:
+            self._arch_log("FAILED - nothing was changed: " + failed)
+            messagebox.showerror("Clean up failed", "Nothing was changed.\n\n" + failed)
+            return
+        self._arch_log("--- Done %s: %d receipt(s), %d medicine line(s), %d customer(s) moved. Backup: %s" % (
+            datetime.now().strftime("%H:%M:%S"), result["moved_receipts"], result["moved_prescriptions"],
+            result["customers"], result["backup"]))
+        self.refresh_archive_counts()
+        self._refresh_after_import()
+        self.say("Archive finished - %d receipt(s) moved" % result["moved_receipts"])
+        messagebox.showinfo("Clean up finished",
+                            "%d receipt(s), %d medicine line(s) and %d customer(s) were moved to the archive "
+                            "tables.\n\nBackup saved:\n%s" % (result["moved_receipts"], result["moved_prescriptions"],
+                                                              result["customers"], result["backup"]))
+
+    # ---- tab: search and print receipts and customers ---------------------------------
+    def build_rcsearch_tab(self):
+        wrap = ttk.Frame(self.tab_rcsearch, padding=(12, 8))
+        wrap.pack(fill="both", expand=True)
+        self.var_rc_style = tk.StringVar(value=self.print_cfg["style"])
+        style_bar = ttk.Frame(wrap)
+        style_bar.pack(fill="x")
+        ttk.Label(style_bar, text="Print style:", font=("Segoe UI", 10, "bold")).pack(side="left")
+        for key, label in RECEIPT_STYLES.items():
+            ttk.Radiobutton(style_bar, text=label, value=key, variable=self.var_rc_style).pack(
+                side="left", padx=(12, 0))
+        ttk.Label(style_bar, text="(paper size and orientation come from Print Settings)",
+                  foreground="#6b7a8c").pack(side="left", padx=12)
+
+        book = ttk.Notebook(wrap)
+        book.pack(fill="both", expand=True, pady=(8, 0))
+        receipts = ttk.Frame(book, padding=8)
+        customers = ttk.Frame(book, padding=8)
+        book.add(receipts, text="  Receipts  ")
+        book.add(customers, text="  Customers  ")
+        self._build_rc_receipts(receipts)
+        self._build_rc_customers(customers)
+
+    def _rc_tree(self, parent, columns, height=12):
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both", expand=True, pady=(8, 0))
+        tree = ttk.Treeview(frame, columns=[c[0] for c in columns], show="headings",
+                            selectmode="browse", height=height)
+        for key, heading, width, anchor in columns:
+            tree.heading(key, text=heading)
+            tree.column(key, width=width, anchor=anchor)
+        vsb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        hsb = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        tree.tag_configure("Archived", foreground="#6c5ce7")
+        tree.tag_configure(STATUS_CANCELLED, foreground="#c0392b", background="#fdeaea")
+        tree.tag_configure(STATUS_RETURNED, foreground="#9a5b00", background="#fdf3e1")
+        return tree
+
+    def _build_rc_receipts(self, parent):
+        self.var_rc_term = tk.StringVar()
+        self.var_rc_source = tk.StringVar(value="Live + Archived")
+        self.var_rc_from = tk.StringVar()
+        self.var_rc_to = tk.StringVar()
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="Search:").pack(side="left")
+        entry = ttk.Entry(bar, textvariable=self.var_rc_term, width=24)
+        entry.pack(side="left", padx=6)
+        entry.bind("<Return>", lambda e: self.search_rc_receipts())
+        ttk.Label(bar, text="Source:").pack(side="left", padx=(8, 0))
+        SearchCombobox(bar, textvariable=self.var_rc_source, state="readonly", width=16,
+                       values=["Live + Archived", "Live only", "Archived only"]).pack(side="left", padx=6)
+        ttk.Label(bar, text="From:").pack(side="left", padx=(8, 0))
+        DatePickerEntry(bar, textvariable=self.var_rc_from, width=11).pack(side="left", padx=4)
+        ttk.Label(bar, text="To:").pack(side="left")
+        DatePickerEntry(bar, textvariable=self.var_rc_to, width=11).pack(side="left", padx=4)
+        ttk.Button(bar, text="Search", command=self.search_rc_receipts).pack(side="left", padx=6)
+        ttk.Button(bar, text="Clear", command=self._rc_clear_receipts).pack(side="left")
+        ttk.Label(parent, text="Search by patient name, phone, doctor or token number.",
+                  foreground="#6b7a8c").pack(anchor="w", pady=(4, 0))
+        self.rc_tree = self._rc_tree(parent, (
+            ("source", "Source", 80, "center"), ("date", "Date", 95, "center"), ("token", "Token", 60, "center"),
+            ("patient", "Patient", 190, "w"), ("phone", "Phone", 120, "center"), ("doctor", "Doctor", 170, "w"),
+            ("status", "Status", 90, "center"), ("reason", "Reason (cancel / return)", 220, "w")))
+        actions = ttk.Frame(parent)
+        actions.pack(fill="x", pady=(8, 0))
+        self.lbl_rc_count = ttk.Label(actions, font=("Segoe UI", 10, "bold"))
+        self.lbl_rc_count.pack(side="left")
+        ttk.Button(actions, text="Export CSV", command=self.export_rc_receipts).pack(side="right")
+        ttk.Button(actions, text="Print prescription", command=lambda: self.print_rc_receipt("prescription")).pack(
+            side="right", padx=6)
+        ttk.Button(actions, text="Print token receipt", command=lambda: self.print_rc_receipt("token")).pack(
+            side="right", padx=6)
+        self._rc_rows = []
+        self.search_rc_receipts()
+
+    def _rc_clear_receipts(self):
+        self.var_rc_term.set("")
+        self.var_rc_from.set("")
+        self.var_rc_to.set("")
+        self.var_rc_source.set("Live + Archived")
+        self.search_rc_receipts()
+
+    def search_rc_receipts(self):
+        for label, var in (("From", self.var_rc_from), ("To", self.var_rc_to)):
+            text = var.get().strip()
+            if text:
+                try:
+                    datetime.strptime(text, "%Y-%m-%d")
+                except ValueError:
+                    messagebox.showwarning("Bad date", "%s date must look like 2026-09-20." % label)
+                    return
+        rows = self.db.search_receipts(
+            self.var_rc_term.get().strip(), self.var_rc_source.get(),
+            self.var_rc_from.get().strip() or None, self.var_rc_to.get().strip() or None)
+        self._rc_rows = rows
+        self.rc_tree.delete(*self.rc_tree.get_children())
+        for r in rows:
+            self.rc_tree.insert(
+                "", "end", iid="%s:%s" % (r["source"], r["rid"]),
+                values=(r["source"], r["visit_date"], r["token_no"], r["patient_name"], r["phone"] or "-",
+                        r["doctor_name"], r["status"], r["status_reason"] or ""),
+                tags=(r["status"] if r["status"] in (STATUS_CANCELLED, STATUS_RETURNED) else r["source"],))
+        self.lbl_rc_count.config(text="%d receipt(s)%s" % (len(rows), "  (first 1000 shown)" if len(rows) >= 1000 else ""))
+
+    def _rc_cfg(self):
+        cfg = dict(self.print_cfg)
+        cfg["style"] = self.var_rc_style.get()
+        return cfg
+
+    def print_rc_receipt(self, what):
+        sel = self.rc_tree.selection()
+        if not sel:
+            messagebox.showinfo("No selection", "Select a receipt from the list first.")
+            return
+        source, rid = sel[0].split(":", 1)
+        token, rows = self.db.receipt_for_print(source, int(rid))
+        if not token:
+            messagebox.showerror("Print failed", "That receipt no longer exists. Search again.")
+            return
+        cfg = self._rc_cfg()
+        if what == "token":
+            self._print_html(token_receipt_html(token, cfg), "token_",
+                             "Token #%s sent to the printer" % token["token_no"], "token receipt")
+            return
+        shown, stamp = self._rx_for_print(rows) if rows else ([], None)
+        if not shown:
+            messagebox.showinfo("Nothing to print", "This receipt has no prescription.")
+            return
+        self._print_html(prescription_receipt_html(token, shown, cfg, stamp), "prescription_",
+                         "Prescription sent to the printer", "prescription")
+
+    def export_rc_receipts(self):
+        if not self._rc_rows:
+            messagebox.showinfo("Nothing to export", "Search first - there are no receipts in the list.")
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv", filetypes=[("CSV file", "*.csv")],
+            initialfile="receipts_%s.csv" % date.today().isoformat())
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["Source", "Date", "Token", "Patient", "Phone", "Doctor", "Status", "Reason"])
+            for r in self._rc_rows:
+                w.writerow([r["source"], r["visit_date"], r["token_no"], r["patient_name"], r["phone"],
+                            r["doctor_name"], r["status"], r["status_reason"]])
+        self.say("Exported %d receipts to %s" % (len(self._rc_rows), path))
+
+    def _build_rc_customers(self, parent):
+        self.var_cu_term = tk.StringVar()
+        self.var_cu_status = tk.StringVar(value="All")
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="Search:").pack(side="left")
+        entry = ttk.Entry(bar, textvariable=self.var_cu_term, width=26)
+        entry.pack(side="left", padx=6)
+        entry.bind("<Return>", lambda e: self.search_rc_customers())
+        ttk.Label(bar, text="Status:").pack(side="left", padx=(8, 0))
+        SearchCombobox(bar, textvariable=self.var_cu_status, state="readonly", width=10,
+                       values=["All", "Active", "Archived"]).pack(side="left", padx=6)
+        ttk.Button(bar, text="Search", command=self.search_rc_customers).pack(side="left", padx=6)
+        ttk.Button(bar, text="Clear", command=self._rc_clear_customers).pack(side="left")
+        ttk.Label(parent, text="A customer is a patient (name + phone) from live and archived receipts. "
+                               "Active = has live receipts; Archived = all receipts are in the archive.",
+                  foreground="#6b7a8c", wraplength=900, justify="left").pack(anchor="w", pady=(4, 0))
+        self.cu_tree = self._rc_tree(parent, (
+            ("name", "Customer", 190, "w"), ("phone", "Phone", 120, "center"), ("age", "Age", 50, "center"),
+            ("gender", "Gender", 70, "center"), ("first", "First visit", 95, "center"),
+            ("last", "Last visit", 95, "center"), ("visits", "Visits", 60, "center"),
+            ("doctor", "Last doctor", 160, "w"), ("status", "Status", 80, "center")), height=8)
+        self.cu_tree.bind("<<TreeviewSelect>>", self._rc_customer_selected)
+        actions = ttk.Frame(parent)
+        actions.pack(fill="x", pady=(8, 0))
+        self.lbl_cu_count = ttk.Label(actions, font=("Segoe UI", 10, "bold"))
+        self.lbl_cu_count.pack(side="left")
+        ttk.Button(actions, text="Export CSV", command=self.export_rc_customers).pack(side="right")
+        ttk.Button(actions, text="Print customer card", command=self.print_rc_customer).pack(side="right", padx=6)
+        ttk.Label(parent, text="Visit history of the selected customer:", font=("Segoe UI", 9, "bold")).pack(
+            anchor="w", pady=(8, 0))
+        self.cuv_tree = self._rc_tree(parent, (
+            ("source", "Source", 80, "center"), ("date", "Date", 95, "center"), ("token", "Token", 60, "center"),
+            ("doctor", "Doctor", 190, "w"), ("status", "Status", 90, "center"),
+            ("reason", "Reason (cancel / return)", 240, "w")), height=5)
+        self._cu_rows = {}
+        self._cu_list = []
+        self.search_rc_customers()
+
+    def _rc_clear_customers(self):
+        self.var_cu_term.set("")
+        self.var_cu_status.set("All")
+        self.search_rc_customers()
+
+    def search_rc_customers(self):
+        rows, total = self.db.search_customers(self.var_cu_term.get().strip(), self.var_cu_status.get())
+        self._cu_list = rows
+        self._cu_rows = {}
+        self.cu_tree.delete(*self.cu_tree.get_children())
+        self.cuv_tree.delete(*self.cuv_tree.get_children())
+        for i, c in enumerate(rows):
+            self._cu_rows[str(i)] = c
+            self.cu_tree.insert(
+                "", "end", iid=str(i),
+                values=(c["name"], c["phone"] or "-", "-" if c["age"] is None else c["age"], c["gender"] or "-",
+                        c["first_visit"], c["last_visit"], c["visits"], c["last_doctor"], c["status"]),
+                tags=("Archived",) if c["status"] == "Archived" else ())
+        self.lbl_cu_count.config(text="%d customer(s)%s" % (total, "  (first %d shown)" % len(rows)
+                                                              if total > len(rows) else ""))
+
+    def _rc_selected_customer(self):
+        sel = self.cu_tree.selection()
+        return self._cu_rows.get(sel[0]) if sel else None
+
+    def _rc_customer_selected(self, _event=None):
+        customer = self._rc_selected_customer()
+        self.cuv_tree.delete(*self.cuv_tree.get_children())
+        if not customer:
+            return
+        for v in self.db.customer_visits(customer["customer_key"]):
+            self.cuv_tree.insert(
+                "", "end", values=(v["source"], v["visit_date"], v["token_no"], v["doctor_name"], v["status"],
+                                   v["status_reason"] or ""),
+                tags=(v["status"] if v["status"] in (STATUS_CANCELLED, STATUS_RETURNED) else v["source"],))
+
+    def print_rc_customer(self):
+        customer = self._rc_selected_customer()
+        if not customer:
+            messagebox.showinfo("No selection", "Select a customer from the list first.")
+            return
+        visits = self.db.customer_visits(customer["customer_key"])
+        self._print_html(customer_card_html(customer, visits, self._rc_cfg()), "customer_",
+                         "Customer card sent to the printer", "customer card")
+
+    def export_rc_customers(self):
+        if not self._cu_list:
+            messagebox.showinfo("Nothing to export", "Search first - there are no customers in the list.")
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv", filetypes=[("CSV file", "*.csv")],
+            initialfile="customers_%s.csv" % date.today().isoformat())
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["Customer", "Phone", "Age", "Gender", "First visit", "Last visit", "Visits",
+                        "Last doctor", "Status"])
+            for c in self._cu_list:
+                w.writerow([c["name"], c["phone"], c["age"], c["gender"], c["first_visit"], c["last_visit"],
+                            c["visits"], c["last_doctor"], c["status"]])
+        self.say("Exported %d customers to %s" % (len(self._cu_list), path))
 
     # ---- tab: change password (superadmin only) ---------------------------------
     def build_password_tab(self):
